@@ -39,8 +39,10 @@ jobs:
       - name: Run
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n test -k "$IMAGE" -d pixel_6
-          config="$(find ~/.android ~/.config -name config.ini -path '*test.avd*' 2> /dev/null | head -n 1)"
+          config="$ANDROID_AVD_HOME/test.avd/config.ini"
           cat >> "$config" <<'C'
           hw.lcd.width=1600
           hw.lcd.height=720
