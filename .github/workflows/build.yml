@@ -82,28 +82,54 @@ jobs:
           echo "ANDROID_LIBS=$(git rev-parse HEAD:lib/android_arm64)" >> "$GITHUB_ENV"
           echo "LINUX_LIBS=$(git rev-parse HEAD:lib/linux_x64)" >> "$GITHUB_ENV"
 
+      # Saved right after the download rather than at the end of the job, which only happens when it
+      # succeeds, to not burden Blender's server with every attempt.
+      - name: Restore data files
+        id: data
+        uses: actions/cache/restore@v5
+        with:
+          path: blender/.git/lfs/objects
+          key: data-${{ hashFiles('ci/versions.env') }}
       - name: Get data files
         run: ci/fetch-lfs.sh blender data
+      - name: Save data files
+        if: steps.data.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: blender/.git/lfs/objects
+          key: data-${{ hashFiles('ci/versions.env') }}
 
       - name: Restore Android libraries
         id: android-libs
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: blender/lib/android_arm64
           key: android_arm64-${{ env.ANDROID_LIBS }}
       - name: Get Android libraries
         if: steps.android-libs.outputs.cache-hit != 'true'
         run: ci/fetch-lfs.sh blender android_arm64
+      - name: Save Android libraries
+        if: steps.android-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: blender/lib/android_arm64
+          key: android_arm64-${{ env.ANDROID_LIBS }}
 
       - name: Restore host libraries
         id: linux-libs
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: blender/lib/linux_x64
           key: linux_x64-${{ env.LINUX_LIBS }}
       - name: Get host libraries
         if: steps.linux-libs.outputs.cache-hit != 'true'
         run: ci/fetch-lfs.sh blender linux_x64
+      - name: Save host libraries
+        if: steps.linux-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: blender/lib/linux_x64
+          key: linux_x64-${{ env.LINUX_LIBS }}
 
       - name: Disk space
         run: |
@@ -112,15 +138,22 @@ jobs:
 
       - name: Restore OpenImageDenoise
         id: oidn
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: blender_build_android/oidn-deps/install-2.5.0
           key: oidn-2.5.0-${{ env.ANDROID_LIBS }}-${{ env.ANDROID_NDK_VERSION }}
       - name: Build OpenImageDenoise
         if: steps.oidn.outputs.cache-hit != 'true'
         run: |
-          blender/build_files/android/build_oidn.sh
+          set -o pipefail
+          bash blender/build_files/android/build_oidn.sh 2>&1 | tee oidn.log | tail -n 60
           rm -rf blender_build_android/oidn-deps/build-* blender_build_android/oidn-deps/oidn-*
+      - name: Save OpenImageDenoise
+        if: steps.oidn.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: blender_build_android/oidn-deps/install-2.5.0
+          key: oidn-2.5.0-${{ env.ANDROID_LIBS }}-${{ env.ANDROID_NDK_VERSION }}
 
       - name: Restore compiler cache
         uses: actions/cache/restore@v5
