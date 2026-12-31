@@ -23,9 +23,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      - run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=3 --list | grep -E 'ndk;|platforms;android-3[67]|build-tools;3[67]' | cut -c1-120
-          ls "$ANDROID_HOME" "$ANDROID_HOME"/{ndk,platforms,build-tools,licenses}
       - run: ci/fetch-source.sh "$RUNNER_TEMP/blender"
       - name: Compile the Java code
         run: |
@@ -70,10 +67,9 @@ jobs:
         run: |
           source ci/versions.env
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          "$sdkmanager" --channel=3 --list | grep -o 'ndk;[0-9.]*[^ |]*' | sort -uV | tail -n 12
-          # The image comes with the licenses accepted, this doesn't accept any.
+          # The image comes with the license of the SDK accepted, this doesn't accept any.
           "$sdkmanager" --channel=3 --install "ndk;$NDK_VERSION" "platforms;$SDK_PLATFORM" \
-            "build-tools;$SDK_BUILD_TOOLS" < /dev/null | grep -v '%' || true
+            "build-tools;$SDK_BUILD_TOOLS" < /dev/null | tr '\r' '\n' | grep -v '%' | tail -n 20 || true
           test -d "$ANDROID_HOME/ndk/$NDK_VERSION"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_VERSION=$NDK_VERSION" >> "$GITHUB_ENV"
