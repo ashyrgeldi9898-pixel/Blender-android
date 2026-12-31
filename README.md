@@ -13,7 +13,7 @@
 5. Меньше памяти под тени EEVEE на телефонах с 8 и 12 ГБ.
 6. Журнал и отчёт о сбое в папке `Download/Blender` на телефоне.
 
-Настроено под Redmi Note 13 Pro+ (Dimensity 7200-Ultra, Mali-G610). Нужны Android 10 или новее, Vulkan и процессор ARMv8.2.
+Настроено под Redmi Note 13 Pro+ (Dimensity 7200-Ultra, Mali-G610). Нужны Android 10 или новее, Vulkan и 64-битный процессор ARM.
 
 ## Сборка
 

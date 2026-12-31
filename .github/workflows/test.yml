@@ -2,6 +2,10 @@ name: Emulator test
 
 on:
   workflow_dispatch:
+    inputs:
+      base:
+        description: Test the release of the port instead, to compare
+        type: boolean
   push:
     branches: [main]
     paths: [test/**, .github/workflows/test.yml]
@@ -21,6 +25,11 @@ jobs:
       - uses: actions/checkout@v6
       - name: Get the APK of the last build
         run: |
+          if [ "$(cat test/apk)" = base ] || [ "${{ inputs.base }}" = true ]; then
+            gh release download v5.3.0-android.20261130 -R simfeo/blender -p blender-5.3.0-android.apk -D apk
+            mv apk/*.apk apk/blender-android.apk
+            exit
+          fi
           run="$(gh run list --workflow build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
           echo "Build $run"
           gh run download "$run" --name blender-android-apk --dir apk

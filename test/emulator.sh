@@ -54,4 +54,5 @@ fi
 adb shell ls -l /sdcard/Download/Blender
 echo "=== blender-log.txt"; adb shell cat /sdcard/Download/Blender/blender-log.txt | head -c 60000
 echo "=== crash buffer"; adb logcat -d -b crash | tail -n 120
-echo "=== messages of Blender and errors"; grep -E ' [EF]/| blender| SDL|vulkan' "$out/logcat.txt" | tail -n 200 | cut -c1-300
+echo "=== messages of Blender and errors"; pids="$(grep -oE "Start proc [0-9]+:$package" "$out/logcat.txt" | grep -oE '[0-9]+' | sort -u | tr '\n' '|')"
+grep -E "\( *(${pids%|})\)" "$out/logcat.txt" | head -n 400 | cut -c1-300

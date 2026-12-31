@@ -5,9 +5,10 @@ set -euo pipefail
 source_dir="$1"
 build_dir="$2"
 
-# Everything here has been required of ARM processors since 2017 to 2018, besides this phone it
-# includes nearly all that can run EEVEE.
-cpu_flags="-march=armv8.2-a+fp16+dotprod+rcpc -mtune=cortex-a715"
+# Order instructions for the fast cores. No newer instructions than what every 64-bit phone has:
+# the emulator used for testing doesn't run them, and those for atomics, the only ones that would
+# matter, are selected at run-time by default.
+cpu_flags="-mtune=cortex-a715"
 
 # For the configuration files, which are loaded before the toolchain.
 export BLENDER_TARGET_ANDROID=ON
