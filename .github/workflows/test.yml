@@ -34,6 +34,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$IMAGE" \
             < /dev/null | tr '\r' '\n' | grep -v '%' | tail -n 15
           ls "$ANDROID_HOME/system-images"/*/*/
+          sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q imagemagick > /dev/null
       - name: Run
         run: |
