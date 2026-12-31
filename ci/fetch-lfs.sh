@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Get data files and precompiled libraries, which Blender hosts on its own server.
-# Usage: fetch-lfs.sh <source directory> data|<library directory name>
+# Usage: fetch-lfs.sh <source directory> data|data:<path>|<library directory name>
 set -euo pipefail
 cd "$1"
 what="$2"
@@ -16,12 +16,17 @@ retry() {
   done
 }
 
-if [ "$what" = data ]; then
+if [[ "$what" = data* ]]; then
   git config --local credential.https://projects.blender.org.helper "$empty_credentials"
   git config --local lfs.url https://projects.blender.org/blender/blender.git/info/lfs
   git lfs install --local
-  retry git lfs pull
-  rm -rf .git/lfs/objects
+  if [[ "$what" = data:* ]]; then
+    retry git lfs pull --include "${what#data:}"
+  else
+    retry git lfs pull
+    # A second copy of every file.
+    rm -rf .git/lfs/objects
+  fi
 else
   commit="$(git rev-parse "HEAD:lib/$what")"
   url="https://projects.blender.org/blender/lib-$what.git"
@@ -34,6 +39,5 @@ else
   GIT_LFS_SKIP_SMUDGE=1 retry git fetch -q --depth 1 origin "$commit"
   GIT_LFS_SKIP_SMUDGE=1 git -c advice.detachedHead=false checkout -q FETCH_HEAD
   retry git lfs pull
-  # A second copy of every file.
   rm -rf .git
 fi
