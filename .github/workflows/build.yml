@@ -1,0 +1,197 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - patches/**
+      - ci/**
+      - .github/workflows/build.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Takes a few minutes, to find mistakes in the Java code before the long build.
+  java:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: ci/fetch-source.sh "$RUNNER_TEMP/blender"
+      - name: Compile the Java code
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          cd "$RUNNER_TEMP/blender/release/android"
+          ./gradlew --console=plain :app:compileReleaseJavaWithJavac \
+            -PblenderVersionName=test -PblenderVersionCode=1 -PblenderMinSdk=29 -PblenderAbi=arm64-v8a
+
+  blender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      CCACHE_MAXSIZE: 3G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+      HOST_CC: gcc-14
+      HOST_CXX: g++-14
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /opt/microsoft \
+            "$ANDROID_HOME"/ndk/*
+          sudo docker image prune --all --force > /dev/null
+          df -h /
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build ccache nasm yasm patchelf gcc-14 g++-14 \
+            libx11-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libegl-dev libsm-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev
+          cmake --version
+
+      - name: Install the Android NDK
+        run: |
+          source ci/versions.env
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # The image comes with the licenses accepted, this doesn't accept any.
+          "$sdkmanager" --channel=3 --install "ndk;$NDK_VERSION" "platforms;$SDK_PLATFORM" \
+            "build-tools;$SDK_BUILD_TOOLS" < /dev/null | grep -v '%' || true
+          test -d "$ANDROID_HOME/ndk/$NDK_VERSION"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_VERSION=$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+
+      - name: Get the source
+        run: |
+          ci/fetch-source.sh "$GITHUB_WORKSPACE/blender"
+          cd blender
+          echo "ANDROID_LIBS=$(git rev-parse HEAD:lib/android_arm64)" >> "$GITHUB_ENV"
+          echo "LINUX_LIBS=$(git rev-parse HEAD:lib/linux_x64)" >> "$GITHUB_ENV"
+
+      - name: Get data files
+        run: ci/fetch-lfs.sh blender data
+
+      - name: Restore Android libraries
+        id: android-libs
+        uses: actions/cache@v5
+        with:
+          path: blender/lib/android_arm64
+          key: android_arm64-${{ env.ANDROID_LIBS }}
+      - name: Get Android libraries
+        if: steps.android-libs.outputs.cache-hit != 'true'
+        run: ci/fetch-lfs.sh blender android_arm64
+
+      - name: Restore host libraries
+        id: linux-libs
+        uses: actions/cache@v5
+        with:
+          path: blender/lib/linux_x64
+          key: linux_x64-${{ env.LINUX_LIBS }}
+      - name: Get host libraries
+        if: steps.linux-libs.outputs.cache-hit != 'true'
+        run: ci/fetch-lfs.sh blender linux_x64
+
+      - name: Disk space
+        run: |
+          df -h /
+          du -sh blender/lib/* blender/.git
+
+      - name: Restore OpenImageDenoise
+        id: oidn
+        uses: actions/cache@v5
+        with:
+          path: blender_build_android/oidn-deps/install-2.5.0
+          key: oidn-2.5.0-${{ env.ANDROID_LIBS }}-${{ env.ANDROID_NDK_VERSION }}
+      - name: Build OpenImageDenoise
+        if: steps.oidn.outputs.cache-hit != 'true'
+        run: |
+          blender/build_files/android/build_oidn.sh
+          rm -rf blender_build_android/oidn-deps/build-* blender_build_android/oidn-deps/oidn-*
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-
+
+      - name: Configure
+        run: ci/configure.sh "$PWD/blender" "$PWD/build" 2>&1 | tee configure.log
+
+      - name: Compile
+        run: |
+          set -o pipefail
+          # Continue after errors, to know all of them. Stop in time to save the cache.
+          timeout --signal=INT 285m ninja -C build -k 0 blender 2>&1 | tee build.log | \
+            grep --line-buffered -E 'error:|FAILED|undefined|warning: .*(mali|android)|ninja:|^\[[0-9]*00/' | cut -c1-400
+
+      - name: Show errors
+        if: failure()
+        run: |
+          ccache --show-stats
+          df -h /
+          grep -E 'error:|undefined|No space|Killed' build.log | sort -u | head -n 40 | cut -c1-300 | \
+            sed 's/^/::error::/' || true
+          tail -n 60 build.log
+
+      - name: Assemble the APK
+        run: |
+          set -o pipefail
+          ninja -C build gradle_assemble 2>&1 | tee assemble.log | tail -n 60
+          mkdir -p out
+          cp build/gradle/app/build/outputs/apk/release/app-release.apk out/blender-android.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs out/blender-android.apk
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging out/blender-android.apk | head -n 8
+          sha256sum out/blender-android.apk
+          ls -l out
+          # To make sense of addresses in crash reports.
+          mkdir -p symbols
+          lib="$(find build/bin -name libblender.so | head -n 1)"
+          "$ANDROID_NDK_ROOT"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -nC --defined-only "$lib" | \
+            grep -i ' t ' | xz -T0 > symbols/libblender.symbols.xz
+          cp "$ANDROID_HOME/build-tools/36.0.0/lib/apksigner.jar" symbols/
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: logs
+          path: "*.log"
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload symbols
+        uses: actions/upload-artifact@v6
+        with:
+          name: symbols
+          path: symbols
+          compression-level: 0
+          retention-days: 90
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: blender-android-apk
+          path: out/blender-android.apk
+          compression-level: 0
+          retention-days: 90

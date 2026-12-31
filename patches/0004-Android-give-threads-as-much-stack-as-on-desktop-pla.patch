@@ -1,0 +1,130 @@
+From c5505867b27ce24c7920acff7e81573811c746db Mon Sep 17 00:00:00 2001
+From: Blender Android <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 17:46:19 +0000
+Subject: [PATCH 4/6] Android: give threads as much stack as on desktop
+ platforms
+
+Threads get 1MB of stack by default, instead of 8MB on Linux. Shader
+compilers of graphics drivers run on the calling thread.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../main/java/org/libsdl/app/SDLActivity.java |  3 +-
+ source/blender/blenlib/intern/threads.cc      |  9 +++++
+ source/blender/gpu/GPU_worker.hh              |  5 +++
+ source/blender/gpu/intern/gpu_worker.cc       | 35 +++++++++++++++++++
+ 4 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/release/android/app/src/main/java/org/libsdl/app/SDLActivity.java b/release/android/app/src/main/java/org/libsdl/app/SDLActivity.java
+index 9548c529..e0690f3d 100644
+--- a/release/android/app/src/main/java/org/libsdl/app/SDLActivity.java
++++ b/release/android/app/src/main/java/org/libsdl/app/SDLActivity.java
+@@ -851,7 +851,8 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
+                     // Start up the C app thread and enable sensor input for the first time
+                     // FIXME: Why aren't we enabling sensor input at start?
+ 
+-                    mSDLThread = new Thread(new SDLMain(), "SDLThread");
++                    // BLENDER: the main thread of a desktop application has 8 MB of stack, the default here is 2 MB.
++                    mSDLThread = new Thread(null, new SDLMain(), "SDLThread", 16L * 1024 * 1024);
+                     mSurface.enableSensor(Sensor.TYPE_ACCELEROMETER, true);
+                     mSDLThread.start();
+ 
+diff --git a/source/blender/blenlib/intern/threads.cc b/source/blender/blenlib/intern/threads.cc
+index e4465e01..a3cfb429 100644
+--- a/source/blender/blenlib/intern/threads.cc
++++ b/source/blender/blenlib/intern/threads.cc
+@@ -192,7 +192,16 @@ void BLI_threadpool_insert(ListBaseT<ThreadSlot> *threadbase, void *callerdata)
+     if (tslot.avail) {
+       tslot.avail = 0;
+       tslot.callerdata = callerdata;
++#ifdef __ANDROID__
++      /* The default is 1MB on Android. Jobs such as final renders expect the 8MB of Linux. */
++      pthread_attr_t attr;
++      pthread_attr_init(&attr);
++      pthread_attr_setstacksize(&attr, size_t(16) * 1024 * 1024);
++      pthread_create(&tslot.pthread, &attr, tslot_thread_start, &tslot);
++      pthread_attr_destroy(&attr);
++#else
+       pthread_create(&tslot.pthread, nullptr, tslot_thread_start, &tslot);
++#endif
+       return;
+     }
+   }
+diff --git a/source/blender/gpu/GPU_worker.hh b/source/blender/gpu/GPU_worker.hh
+index f1a6637a..1db9b68d 100644
+--- a/source/blender/gpu/GPU_worker.hh
++++ b/source/blender/gpu/GPU_worker.hh
+@@ -31,7 +31,12 @@ using WorkID = uint64_t;
+  */
+ class GPUWorker {
+  private:
++#ifdef __ANDROID__
++  /** `std::thread` can't be given a stack size, see #GPUWorker::GPUWorker. */
++  Vector<pthread_t> threads_;
++#else
+   Vector<std::unique_ptr<std::thread>> threads_;
++#endif
+   ThreadQueue *work_queue_;
+   WorkCallback callback_;
+ 
+diff --git a/source/blender/gpu/intern/gpu_worker.cc b/source/blender/gpu/intern/gpu_worker.cc
+index 57c3d2c4..774599ba 100644
+--- a/source/blender/gpu/intern/gpu_worker.cc
++++ b/source/blender/gpu/intern/gpu_worker.cc
+@@ -19,8 +19,37 @@ GPUWorker::GPUWorker(uint32_t threads_count, ContextType context_type, WorkCallb
+     UNUSED_VARS(i);
+     std::shared_ptr<GPUSecondaryContext> thread_context =
+         context_type == ContextType::PerThread ? std::make_shared<GPUSecondaryContext>() : nullptr;
++#ifdef __ANDROID__
++    /* Threads get 1MB of stack by default on Android, on Linux it's 8MB. The shader compilers of
++     * drivers run on the calling thread and need a lot of it for shaders as large as EEVEE's. */
++    struct ThreadArgs {
++      GPUWorker *worker;
++      std::shared_ptr<GPUSecondaryContext> context;
++    };
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, size_t(16) * 1024 * 1024);
++    pthread_t thread;
++    ThreadArgs *args = new ThreadArgs{this, thread_context};
++    const int error = pthread_create(
++        &thread,
++        &attr,
++        [](void *data) -> void * {
++          std::unique_ptr<ThreadArgs> args(static_cast<ThreadArgs *>(data));
++          args->worker->run(args->context);
++          return nullptr;
++        },
++        args);
++    pthread_attr_destroy(&attr);
++    if (error != 0) {
++      delete args;
++      continue;
++    }
++    threads_.append(thread);
++#else
+     threads_.append(
+         std::make_unique<std::thread>([this, thread_context]() { this->run(thread_context); }));
++#endif
+   }
+ }
+ 
+@@ -32,9 +61,15 @@ GPUWorker::~GPUWorker()
+   BLI_thread_queue_nowait(work_queue_);
+   /* But we still wait, in case the above assert fails. */
+   BLI_thread_queue_wait_finish(work_queue_);
++#ifdef __ANDROID__
++  for (const pthread_t thread : threads_) {
++    pthread_join(thread, nullptr);
++  }
++#else
+   for (std::unique_ptr<std::thread> &thread : threads_) {
+     thread->join();
+   }
++#endif
+   BLI_thread_queue_free(work_queue_);
+ }
+ 
+-- 
+2.43.0
+

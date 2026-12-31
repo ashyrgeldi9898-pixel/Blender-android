@@ -1,0 +1,95 @@
+From 7a0ba7ec88be1b942ef65aa92d0823cd1426d2bd Mon Sep 17 00:00:00 2001
+From: Kenn <kenn42000@yahoo.com>
+Date: Mon, 7 Dec 2026 16:50:25 -0500
+Subject: [PATCH 2/6] GHOST: SDL: release the Vulkan surface when Android
+ backgrounds the app
+
+Destroy the swapchain and VkSurfaceKHR on SDL_EVENT_WILL_ENTER_BACKGROUND
+(main thread), so nothing stays attached to a native window that Android
+destroys, e.g. when a foldable moves the activity to another display.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ intern/ghost/intern/GHOST_ContextVK.cc | 22 ++++++++++++++++++++++
+ intern/ghost/intern/GHOST_ContextVK.hh |  7 +++++++
+ intern/ghost/intern/GHOST_SystemSDL.cc | 13 +++++++++++++
+ 3 files changed, 42 insertions(+)
+
+diff --git a/intern/ghost/intern/GHOST_ContextVK.cc b/intern/ghost/intern/GHOST_ContextVK.cc
+index 9b0e4f24..dc0f150a 100644
+--- a/intern/ghost/intern/GHOST_ContextVK.cc
++++ b/intern/ghost/intern/GHOST_ContextVK.cc
+@@ -1930,6 +1930,28 @@ GHOST_TSuccess GHOST_ContextVK::destroySwapchain()
+ }
+ 
+ #ifdef WITH_GHOST_SDL
++void GHOST_ContextVK::releaseSurface()
++{
++  if (!vulkan_instance.has_value() || !vulkan_instance->device.has_value()) {
++    return;
++  }
++  GHOST_InstanceVK &instance_vk = vulkan_instance.value();
++
++  /* Waits for the device to idle, so no queued present or acquire still targets the window.
++   * Buffers presented to a display that is being powered off (folding a Galaxy Z Fold) may
++   * otherwise keep release fences that never signal, hanging the next dequeue. */
++  destroySwapchain();
++
++  if (surface_ != VK_NULL_HANDLE) {
++    volk::vkDestroySurfaceKHR(instance_vk.vk_instance, surface_, nullptr);
++    surface_ = VK_NULL_HANDLE;
++  }
++
++  /* Keep the frame slot recreateSwapchain() expects; destroySwapchain() cleared the vector. */
++  frame_data_.resize(2);
++  render_frame_ = 0;
++}
++
+ GHOST_TSuccess GHOST_ContextVK::recreateSurface()
+ {
+   GHOST_InstanceVK &instance_vk = vulkan_instance.value();
+diff --git a/intern/ghost/intern/GHOST_ContextVK.hh b/intern/ghost/intern/GHOST_ContextVK.hh
+index dff47be5..25dbf3de 100644
+--- a/intern/ghost/intern/GHOST_ContextVK.hh
++++ b/intern/ghost/intern/GHOST_ContextVK.hh
+@@ -196,6 +196,13 @@ class GHOST_ContextVK : public GHOST_Context {
+ #ifdef WITH_GHOST_SDL
+   /** Recreate the SDL presentation surface and swapchain. */
+   GHOST_TSuccess recreateSurface();
++
++  /**
++   * Release the swapchain and presentation surface while the native window is going away
++   * (Android backgrounding, or the activity moving to another physical display on foldables).
++   * Drawing is skipped until #recreateSurface() runs again.
++   */
++  void releaseSurface();
+ #endif
+ 
+ #ifdef WITH_GHOST_WAYLAND
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.cc b/intern/ghost/intern/GHOST_SystemSDL.cc
+index cc636b5c..5e7a2a37 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.cc
++++ b/intern/ghost/intern/GHOST_SystemSDL.cc
+@@ -96,6 +96,19 @@ GHOST_SystemSDL::~GHOST_SystemSDL()
+ #ifdef WITH_VULKAN_BACKEND
+ bool SDLCALL GHOST_SystemSDL::vulkanLifecycleEventWatch(void *userdata, SDL_Event *event)
+ {
++  /* Release presentation resources before the native window is torn down. Only on the main
++   * thread: that is the thread drawing with these Vulkan objects, and the one SDL pumps (and
++   * then blocks) on while the app is paused. Queuing this instead would run it only after
++   * resuming, when the old window may already belong to another display. */
++  if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND && SDL_IsMainThread()) {
++    GHOST_SystemSDL *system = static_cast<GHOST_SystemSDL *>(userdata);
++    for (GHOST_IWindow *iwindow : system->window_manager_->getWindows()) {
++      if (iwindow->getDrawingContextType() == GHOST_kDrawingContextTypeVulkan) {
++        static_cast<GHOST_ContextVK *>(iwindow->getDrawingContext())->releaseSurface();
++      }
++    }
++    return true;
++  }
+   if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+     GHOST_SystemSDL *system = static_cast<GHOST_SystemSDL *>(userdata);
+     SDL_Event recreate_surface_event = {};
+-- 
+2.43.0
+

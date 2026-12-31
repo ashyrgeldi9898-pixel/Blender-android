@@ -1,0 +1,1520 @@
+From 64b49cb2cb63f423d1f6a88103b25dca58076e26 Mon Sep 17 00:00:00 2001
+From: Blender Android <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 17:38:09 +0000
+Subject: [PATCH 1/6] Android: desktop mouse and keyboard behaviour
+
+- Lock the pointer when a drag runs out of screen, so orbiting, moving and
+  number fields continue without limit.
+- Track the state of all mouse buttons, so none gets stuck or is missed while
+  the pointer is captured. Correct the order of the side buttons.
+- Pass on wheel steps of high resolution wheels and of both directions.
+- Enter text with the layout selected in the system, including dead keys.
+- Draw Blender's own cursors at the size of the display.
+- Limit the adaptations to touch-screens to input that comes from one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ intern/ghost/intern/GHOST_SystemSDL.cc        | 289 ++++++++++++++-
+ intern/ghost/intern/GHOST_SystemSDL.hh        |  48 +++
+ intern/ghost/intern/GHOST_WindowSDL.cc        | 137 ++++++-
+ intern/ghost/intern/GHOST_WindowSDL.hh        |  15 +
+ .../org/blender/blender/BlenderActivity.java  |   3 +
+ .../org/blender/blender/BlenderSurface.java   |  34 +-
+ .../java/org/libsdl/app/BlenderInput.java     | 347 ++++++++++++++++++
+ source/blender/blenkernel/BKE_wm_runtime.hh   |   4 +
+ .../editors/interface/interface_handlers.cc   |  13 +-
+ .../editors/interface/interface_panel.cc      |  25 +-
+ .../editors/interface/view2d/view2d_ops.cc    |  10 +
+ .../editors/screen/screen_user_menu.cc        |   5 +-
+ source/blender/windowmanager/WM_api.hh        |   6 +
+ .../windowmanager/intern/wm_event_system.cc   |  11 +-
+ .../blender/windowmanager/intern/wm_files.cc  |   1 +
+ .../windowmanager/intern/wm_modifier_wheel.cc |  28 +-
+ 16 files changed, 937 insertions(+), 39 deletions(-)
+ create mode 100644 release/android/app/src/main/java/org/libsdl/app/BlenderInput.java
+
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.cc b/intern/ghost/intern/GHOST_SystemSDL.cc
+index 3ea95ca2..cc636b5c 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.cc
++++ b/intern/ghost/intern/GHOST_SystemSDL.cc
+@@ -45,6 +45,11 @@ GHOST_SystemSDL::GHOST_SystemSDL() : GHOST_System()
+   }
+ #endif
+ 
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  /* Text input stays active for the physical keyboard, it must not bring up the on-screen one. */
++  SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
++#endif
++
+   /* SDL's pen mouse emulation updates the state read by getCursorPosition() and getButtons().
+    * Keep it enabled for those queries, but discard its mouse events since we handle pen events
+    * directly. Disable pen touch emulation to avoid duplicate input. */
+@@ -386,6 +391,13 @@ static GHOST_TKey convertSDLKey(SDL_Scancode key)
+        * however the only GHOST key that uses the scan-code is GrLess. */
+       GXMAP(type, SDL_SCANCODE_NONUSBACKSLASH, GHOST_kKeyGrLess);
+ 
++#ifdef __ANDROID__
++      /* Keyboards made for Android have a back key in place of Escape. */
++      GXMAP(type, SDL_SCANCODE_AC_BACK, GHOST_kKeyEsc);
++      /* Android's name for the application (context menu) key. */
++      GXMAP(type, SDL_SCANCODE_MENU, GHOST_kKeyApp);
++#endif
++
+       default:
+         printf("Unknown\n");
+         type = GHOST_kKeyUnknown;
+@@ -545,6 +557,145 @@ static SDL_Window *SDL_GetWindowFromID_fallback(SDL_WindowID id)
+   return sdl_win;
+ }
+ 
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++/* -------------------------------------------------------------------- */
++/** \name Pointer Lock
++ *
++ * On other platforms #GHOST_kGrabWrap moves the pointer to the opposite side whenever it leaves the
++ * grab bounds, so a drag never runs out of screen. Android has no way to move the pointer,
++ * only to lock it and report motion from then on.
++ *
++ * - #GHOST_kGrabHide locks right away: the pointer isn't visible,
++ *   and has to be back where the drag began afterwards.
++ * - #GHOST_kGrabWrap leaves the pointer alone until it is about to run out of space. So for most
++ *   drags it stays where it was moved to, as it would on a desktop. From there on it's locked and
++ *   the window manager draws the cursor (see #GHOST_Window::getCursorGrabUseSoftwareDisplay).
++ *
++ * Touch and pen input are absolute, they are never locked.
++ * \{ */
++
++void GHOST_SystemSDL::pointerLockPushCursorEvent(const uint64_t event_ms)
++{
++  pushEvent(std::make_unique<GHOST_EventCursor>(event_ms,
++                                                GHOST_kEventCursorMove,
++                                                pointer_lock_.window,
++                                                int32_t(std::floor(pointer_lock_.xy[0])),
++                                                int32_t(std::floor(pointer_lock_.xy[1])),
++                                                GHOST_TABLET_DATA_NONE));
++}
++
++void GHOST_SystemSDL::pointerLockBegin(GHOST_WindowSDL *window, const int32_t x, const int32_t y)
++{
++  if (pointer_lock_.window == window) {
++    return;
++  }
++  pointerLockEnd();
++
++  if (!SDL_SetWindowRelativeMouseMode(window->getSDLWindow(), true)) {
++    /* Not supported by this device, the pointer keeps moving until it reaches the edges. */
++    return;
++  }
++  pointer_lock_.window = window;
++  pointer_lock_.lock_xy[0] = x;
++  pointer_lock_.lock_xy[1] = y;
++  pointer_lock_.xy[0] = x;
++  pointer_lock_.xy[1] = y;
++}
++
++void GHOST_SystemSDL::pointerLockEnd()
++{
++  if (pointer_lock_.window == nullptr) {
++    return;
++  }
++  GHOST_WindowSDL *window = pointer_lock_.window;
++  SDL_Window *sdl_win = window->getSDLWindow();
++  pointer_lock_.window = nullptr;
++
++  SDL_SetWindowRelativeMouseMode(sdl_win, false);
++
++  /* SDL moved its idea of the position along with the relative motion, while the system pointer
++   * didn't move. Correct SDL's state and tell Blender where the pointer really is. */
++  int x_win, y_win;
++  SDL_GetWindowPosition(sdl_win, &x_win, &y_win);
++  SDL_WarpMouseInWindow(sdl_win,
++                        float(pointer_lock_.lock_xy[0] - x_win),
++                        float(pointer_lock_.lock_xy[1] - y_win));
++
++  pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
++                                                GHOST_kEventCursorMove,
++                                                window,
++                                                pointer_lock_.lock_xy[0],
++                                                pointer_lock_.lock_xy[1],
++                                                GHOST_TABLET_DATA_NONE));
++}
++
++void GHOST_SystemSDL::pointerLockRemoveWindow(const GHOST_WindowSDL *window)
++{
++  if (pointer_lock_.window == window) {
++    SDL_SetWindowRelativeMouseMode(pointer_lock_.window->getSDLWindow(), false);
++    pointer_lock_.window = nullptr;
++  }
++}
++
++void GHOST_SystemSDL::pointerLockUpdateForGrab(GHOST_WindowSDL *window,
++                                               const GHOST_TGrabCursorMode mode)
++{
++  switch (mode) {
++    case GHOST_kGrabDisable:
++    case GHOST_kGrabNormal:
++      if (pointer_lock_.window == window) {
++        pointerLockEnd();
++      }
++      break;
++    case GHOST_kGrabWrap:
++      /* Locked by #processEvent once the pointer reaches the bounds. */
++      break;
++    case GHOST_kGrabHide: {
++      int32_t x, y;
++      if (pointer_is_mouse_ && getCursorPosition(x, y) == GHOST_kSuccess) {
++        pointerLockBegin(window, x, y);
++      }
++      break;
++    }
++  }
++}
++
++bool GHOST_SystemSDL::pointerLockNeeded(GHOST_WindowSDL *window,
++                                        const int32_t x,
++                                        const int32_t y) const
++{
++  if (window->getCursorGrabMode() != GHOST_kGrabWrap) {
++    return false;
++  }
++  GHOST_Rect client, bounds;
++  window->getClientBounds(client);
++  if (window->getCursorGrabBounds(bounds) == GHOST_kFailure) {
++    bounds = client;
++  }
++
++  /* Locking takes the system a few milliseconds, during which the pointer still moves and would
++   * stop at the edge of the screen. So begin some distance away from it. */
++  const int32_t margin = std::max(8, std::min(client.getWidth(), client.getHeight()) / 32);
++
++  const GHOST_TAxisFlag axis = window->getCursorGrabAxis();
++  if (axis & GHOST_kAxisX) {
++    if (x < std::max(bounds.l_, client.l_ + margin) || x >= std::min(bounds.r_, client.r_ - margin))
++    {
++      return true;
++    }
++  }
++  if (axis & GHOST_kAxisY) {
++    if (y < std::max(bounds.t_, client.t_ + margin) || y >= std::min(bounds.b_, client.b_ - margin))
++    {
++      return true;
++    }
++  }
++  return false;
++}
++
++/** \} */
++#endif /* GHOST_SDL_USE_POINTER_LOCK */
++
+ #ifdef __ANDROID__
+ void GHOST_SystemSDL::processTouchEvent(const SDL_TouchFingerEvent &sdl_sub_evt)
+ {
+@@ -665,6 +816,7 @@ void GHOST_SystemSDL::processTouchEvent(const SDL_TouchFingerEvent &sdl_sub_evt)
+ 
+   auto set_cursor = [&](const float x, const float y) {
+     use_touch_cursor_position_ = true;
++    pointer_is_mouse_ = false;
+     touch_cursor_x_ = int32_t(x * width) + x_win;
+     touch_cursor_y_ = int32_t(y * height) + y_win;
+   };
+@@ -1038,6 +1190,9 @@ void GHOST_SystemSDL::processPenEvent(const SDL_Event &sdl_event)
+ #ifdef __ANDROID__
+   use_touch_cursor_position_ = false;
+ #endif
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  pointer_is_mouse_ = false;
++#endif
+ 
+   int x_win, y_win;
+   SDL_GetWindowPosition(sdl_win, &x_win, &y_win);
+@@ -1171,6 +1326,13 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+           g_event = std::make_unique<GHOST_Event>(event_ms, GHOST_kEventWindowActivate, window);
+           break;
+         case SDL_EVENT_WINDOW_FOCUS_LOST:
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++          /* The system releases the pointer by itself. */
++          if (window && pointer_lock_.window == window) {
++            pointerLockEnd();
++          }
++          pending_text_utf8_[0] = '\0';
++#endif
+           g_event = std::make_unique<GHOST_Event>(event_ms, GHOST_kEventWindowDeactivate, window);
+           break;
+         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+@@ -1226,6 +1388,33 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+       int32_t x_root = int32_t(sdl_sub_evt.x) + x_win;
+       int32_t y_root = int32_t(sdl_sub_evt.y) + y_win;
+ 
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++      pointer_is_mouse_ = true;
++      if (pointer_lock_.window) {
++        pointer_lock_.xy[0] += sdl_sub_evt.xrel;
++        pointer_lock_.xy[1] += sdl_sub_evt.yrel;
++        if (pointer_lock_.window->getCursorGrabMode() == GHOST_kGrabWrap) {
++          /* The other axis stops at the window as it would when moving the pointer. */
++          GHOST_Rect client;
++          pointer_lock_.window->getClientBounds(client);
++          const GHOST_TAxisFlag axis = pointer_lock_.window->getCursorGrabAxis();
++          if (!(axis & GHOST_kAxisX)) {
++            pointer_lock_.xy[0] = std::clamp(
++                pointer_lock_.xy[0], double(client.l_), double(client.r_ - 1));
++          }
++          if (!(axis & GHOST_kAxisY)) {
++            pointer_lock_.xy[1] = std::clamp(
++                pointer_lock_.xy[1], double(client.t_), double(client.b_ - 1));
++          }
++        }
++        pointerLockPushCursorEvent(event_ms);
++        break;
++      }
++      if (pointerLockNeeded(window, x_root, y_root)) {
++        pointerLockBegin(window, x_root, y_root);
++      }
++#endif
++
+ #if 0
+       if (window->getCursorGrabMode() != GHOST_kGrabDisable &&
+           window->getCursorGrabMode() != GHOST_kGrabNormal)
+@@ -1285,6 +1474,15 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+       if (sdl_sub_evt.which == SDL_PEN_MOUSEID) {
+         break;
+       }
++#ifdef __ANDROID__
++      if (sdl_sub_evt.which == SDL_TOUCH_MOUSEID) {
++        break;
++      }
++      use_touch_cursor_position_ = false;
++#endif
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++      pointer_is_mouse_ = true;
++#endif
+       const uint64_t event_ms = SDL_NS_TO_MS(sdl_sub_evt.timestamp);
+       GHOST_TButton gbmask = GHOST_kButtonMaskLeft;
+       GHOST_TEventType type = sdl_sub_evt.down ? GHOST_kEventButtonDown : GHOST_kEventButtonUp;
+@@ -1324,13 +1522,15 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+       GHOST_WindowSDL *window = findGhostWindow(
+           SDL_GetWindowFromID_fallback(sdl_sub_evt.windowID));
+       assert(window != nullptr);
+-      if (sdl_sub_evt.x != 0.0f) {
+-        g_event = std::make_unique<GHOST_EventWheel>(
+-            event_ms, window, GHOST_kEventWheelAxisHorizontal, int(sdl_sub_evt.x));
++      /* Use whole steps: SDL adds up the fractions sent by high resolution wheels & touch-pads.
++       * Both directions can change in the same event. */
++      if (sdl_sub_evt.integer_x != 0) {
++        pushEvent(std::make_unique<GHOST_EventWheel>(
++            event_ms, window, GHOST_kEventWheelAxisHorizontal, sdl_sub_evt.integer_x));
+       }
+-      else if (sdl_sub_evt.y != 0.0f) {
+-        g_event = std::make_unique<GHOST_EventWheel>(
+-            event_ms, window, GHOST_kEventWheelAxisVertical, int(sdl_sub_evt.y));
++      if (sdl_sub_evt.integer_y != 0) {
++        pushEvent(std::make_unique<GHOST_EventWheel>(
++            event_ms, window, GHOST_kEventWheelAxisVertical, sdl_sub_evt.integer_y));
+       }
+       break;
+     }
+@@ -1353,6 +1553,25 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+     case SDL_EVENT_PEN_AXIS:
+       processPenEvent(*sdl_event);
+       break;
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++    case SDL_EVENT_TEXT_INPUT: {
++      /* `BlenderInput.java` sends the text of a key right before the key itself, so both can be
++       * passed on in a single event as GHOST expects. That way the layout selected in the system
++       * applies, whichever alphabet it uses. */
++      const SDL_TextInputEvent &sdl_sub_evt = sdl_event->text;
++      const char *text = sdl_sub_evt.text ? sdl_sub_evt.text : "";
++      const char *text_next = text;
++      SDL_StepUTF8(&text_next, nullptr);
++      const size_t len = size_t(text_next - text);
++      pending_text_utf8_[0] = '\0';
++      if (len < sizeof(pending_text_utf8_)) {
++        memcpy(pending_text_utf8_, text, len);
++        pending_text_utf8_[len] = '\0';
++      }
++      pending_text_time_ms_ = SDL_NS_TO_MS(sdl_sub_evt.timestamp);
++      break;
++    }
++#endif
+     case SDL_EVENT_KEY_DOWN:
+     case SDL_EVENT_KEY_UP: {
+       const SDL_KeyboardEvent &sdl_sub_evt = sdl_event->key;
+@@ -1371,9 +1590,31 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+       /* TODO(@ideasman42): support full unicode, SDL supports this but it needs to be
+        * explicitly enabled via #SDL_StartTextInput which GHOST would have to wrap. */
+       char utf8_buf[sizeof(GHOST_TEventKeyData::utf8_buf)] = {'\0'};
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++      if (type == GHOST_kEventKeyDown) {
++        SDL_Window *sdl_win = window->getSDLWindow();
++        if (!SDL_TextInputActive(sdl_win)) {
++          /* No text was sent along with this key, use the US layout as fall-back. */
++          SDL_StartTextInput(sdl_win);
++          utf8_buf[0] = convert_keyboard_event_to_ascii(sdl_sub_evt);
++        }
++        else if (pending_text_utf8_[0] != '\0' && event_ms - pending_text_time_ms_ < 100) {
++          memcpy(utf8_buf, pending_text_utf8_, sizeof(utf8_buf));
++        }
++        else if (sdl_sub_evt.scancode >= SDL_SCANCODE_KP_DIVIDE &&
++                 sdl_sub_evt.scancode <= SDL_SCANCODE_KP_PERIOD &&
++                 sdl_sub_evt.scancode != SDL_SCANCODE_KP_ENTER)
++        {
++          /* Android doesn't send digits while Num Lock is off, which is its default. */
++          utf8_buf[0] = convert_keyboard_event_to_ascii(sdl_sub_evt);
++        }
++        pending_text_utf8_[0] = '\0';
++      }
++#else
+       if (type == GHOST_kEventKeyDown) {
+         utf8_buf[0] = convert_keyboard_event_to_ascii(sdl_sub_evt);
+       }
++#endif
+ 
+       g_event = std::make_unique<GHOST_EventKey>(
+           event_ms, type, window, gkey, is_repeat, utf8_buf);
+@@ -1401,6 +1642,20 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+ 
+ GHOST_TSuccess GHOST_SystemSDL::getCursorPosition(int32_t &x, int32_t &y) const
+ {
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  if (GHOST_WindowSDL *window = pointer_lock_.window) {
++    x = int32_t(std::floor(pointer_lock_.xy[0]));
++    y = int32_t(std::floor(pointer_lock_.xy[1]));
++    if (window->getCursorGrabMode() == GHOST_kGrabWrap) {
++      GHOST_Rect bounds;
++      if (window->getCursorGrabBounds(bounds) == GHOST_kFailure) {
++        window->getClientBounds(bounds);
++      }
++      bounds.wrapPoint(x, y, 0, window->getCursorGrabAxis());
++    }
++    return GHOST_kSuccess;
++  }
++#endif
+ #ifdef __ANDROID__
+   if (use_touch_cursor_position_) {
+     x = touch_cursor_x_;
+@@ -1426,6 +1681,20 @@ GHOST_TSuccess GHOST_SystemSDL::getCursorPosition(int32_t &x, int32_t &y) const
+ 
+ GHOST_TSuccess GHOST_SystemSDL::setCursorPosition(int32_t x, int32_t y)
+ {
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  if (pointer_lock_.window) {
++    pointer_lock_.xy[0] = x;
++    pointer_lock_.xy[1] = y;
++    pointerLockPushCursorEvent(getMilliSeconds());
++    return GHOST_kSuccess;
++  }
++#  ifdef __ANDROID__
++  /* The system pointer cannot be moved. SDL would report motion to the new position regardless,
++   * and Blender would act on a location the pointer isn't at. */
++  return GHOST_kFailure;
++#  endif
++#endif
++
+   int x_win, y_win;
+   SDL_Window *win = SDL_GetMouseFocus();
+   if (win == nullptr) {
+@@ -1544,6 +1813,8 @@ GHOST_TSuccess GHOST_SystemSDL::getButtons(GHOST_Buttons &buttons) const
+   buttons.set(GHOST_kButtonMaskLeft, (state & SDL_BUTTON_LMASK) != 0);
+   buttons.set(GHOST_kButtonMaskMiddle, (state & SDL_BUTTON_MMASK) != 0);
+   buttons.set(GHOST_kButtonMaskRight, (state & SDL_BUTTON_RMASK) != 0);
++  buttons.set(GHOST_kButtonMaskButton4, (state & SDL_BUTTON_X1MASK) != 0);
++  buttons.set(GHOST_kButtonMaskButton5, (state & SDL_BUTTON_X2MASK) != 0);
+ 
+   return GHOST_kSuccess;
+ }
+@@ -1554,6 +1825,10 @@ GHOST_TCapabilityFlag GHOST_SystemSDL::getCapabilities() const
+       GHOST_CAPABILITY_FLAG_ALL &
+       /* NOTE: order the following flags as they they're declared in the source. */
+       ~(
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++          /* The pointer cannot be moved, only locked. */
++          GHOST_kCapabilityCursorWarp |
++#endif
+           /* This SDL back-end has not yet implemented image copy/paste. */
+           GHOST_kCapabilityClipboardImage |
+           /* This SDL back-end has not yet implemented color sampling the desktop. */
+@@ -1566,8 +1841,10 @@ GHOST_TCapabilityFlag GHOST_SystemSDL::getCapabilities() const
+           GHOST_kCapabilityMultiMonitorPlacement |
+           /* No support for a Hyper modifier key. */
+           GHOST_kCapabilityKeyboardHyperKey |
++#ifndef GHOST_SDL_USE_POINTER_LOCK
+           /* No support yet for RGBA mouse cursors. */
+           GHOST_kCapabilityCursorRGBA |
++#endif
+           /* No support yet for dynamic cursor generation. */
+           GHOST_kCapabilityCursorGenerator |
+           /* No support for window path meta-data. */
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.hh b/intern/ghost/intern/GHOST_SystemSDL.hh
+index 50e37469..ec307618 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.hh
++++ b/intern/ghost/intern/GHOST_SystemSDL.hh
+@@ -17,6 +17,17 @@
+ 
+ #include <SDL3/SDL.h>
+ 
++/**
++ * Android applications cannot move the system pointer, so a grab cannot wrap it at the edges the
++ * way the other desktop back-ends do. The pointer is locked instead (SDL's relative mouse mode,
++ * Android's pointer capture) and the unbounded position is tracked here, see #PointerLock.
++ *
++ * Can be defined on other platforms to test this without a device.
++ */
++#if defined(__ANDROID__) && !defined(GHOST_SDL_USE_POINTER_LOCK)
++#  define GHOST_SDL_USE_POINTER_LOCK
++#endif
++
+ class GHOST_WindowSDL;
+ 
+ class GHOST_SystemSDL : public GHOST_System {
+@@ -59,7 +70,44 @@ class GHOST_SystemSDL : public GHOST_System {
+ 
+   GHOST_TSuccess disposeContext(GHOST_IContext *context) override;
+ 
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  /** Called by windows right before their grab mode changes. */
++  void pointerLockUpdateForGrab(GHOST_WindowSDL *window, GHOST_TGrabCursorMode mode);
++
++  /** Whether the system pointer is locked for this window (hidden, only reporting motion). */
++  bool pointerLockIsActive(const GHOST_WindowSDL *window) const
++  {
++    return pointer_lock_.window == window;
++  }
++
++  /** Forget about a window that is being destroyed. */
++  void pointerLockRemoveWindow(const GHOST_WindowSDL *window);
++#endif
++
+  private:
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  /** State while the system pointer is locked, in screen coordinates. */
++  struct PointerLock {
++    /** The window that locked the pointer, null when it moves freely. */
++    GHOST_WindowSDL *window = nullptr;
++    /** Where the system pointer was locked, it shows up there again once released. */
++    int32_t lock_xy[2] = {0, 0};
++    /** The position Blender sees. Not limited to the window, nor wrapped. */
++    double xy[2] = {0.0, 0.0};
++  } pointer_lock_;
++
++  /** False when touch or a pen moved the cursor last, those cannot be locked. */
++  bool pointer_is_mouse_ = false;
++
++  void pointerLockBegin(GHOST_WindowSDL *window, int32_t x, int32_t y);
++  void pointerLockEnd();
++  void pointerLockPushCursorEvent(uint64_t event_ms);
++  bool pointerLockNeeded(GHOST_WindowSDL *window, int32_t x, int32_t y) const;
++
++  /** Text produced by the key event that follows, and when it was received. */
++  char pending_text_utf8_[sizeof(GHOST_TEventKeyData::utf8_buf)] = {'\0'};
++  uint64_t pending_text_time_ms_ = 0;
++#endif
+ #ifdef WITH_VULKAN_BACKEND
+   static bool SDLCALL vulkanLifecycleEventWatch(void *userdata, SDL_Event *event);
+ 
+diff --git a/intern/ghost/intern/GHOST_WindowSDL.cc b/intern/ghost/intern/GHOST_WindowSDL.cc
+index fb8c66b4..cff07f33 100644
+--- a/intern/ghost/intern/GHOST_WindowSDL.cc
++++ b/intern/ghost/intern/GHOST_WindowSDL.cc
+@@ -17,6 +17,7 @@
+ 
+ #include <cassert>
+ #include <cstdlib>
++#include <cstring>
+ 
+ GHOST_WindowSDL::GHOST_WindowSDL(GHOST_SystemSDL *system,
+                                  const char *title,
+@@ -57,6 +58,10 @@ GHOST_WindowSDL::GHOST_WindowSDL(GHOST_SystemSDL *system,
+   sdl_win_ = SDL_CreateWindow(title, width, height, window_flags);
+   if (sdl_win_) {
+     SDL_SetWindowPosition(sdl_win_, left, top);
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++    /* Have the text of keys sent along, see #SDL_EVENT_TEXT_INPUT in GHOST_SystemSDL.cc. */
++    SDL_StartTextInput(sdl_win_);
++#endif
+   }
+ 
+   /* now set up the rendering context. */
+@@ -74,6 +79,9 @@ GHOST_WindowSDL::GHOST_WindowSDL(GHOST_SystemSDL *system,
+ 
+ GHOST_WindowSDL::~GHOST_WindowSDL()
+ {
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  system_->pointerLockRemoveWindow(this);
++#endif
+   if (sdl_custom_cursor_) {
+     SDL_DestroyCursor(sdl_custom_cursor_);
+   }
+@@ -639,13 +647,68 @@ static SDL_Cursor *getStandardCursorShape(GHOST_TStandardCursor shape)
+   return sdl_std_cursor_array[int(shape)];
+ }
+ 
+-GHOST_TSuccess GHOST_WindowSDL::setWindowCursorGrab(GHOST_TGrabCursorMode /*mode*/)
++#ifdef __ANDROID__
++/**
++ * BlenderActivity may shrink the surface buffers, in which case each of their pixels
++ * covers this many pixels of the screen.
++ */
++static int android_render_divisor()
++{
++  static const int divisor = []() {
++    const char *value = getenv("BLENDER_ANDROID_RENDER_DIVISOR");
++    const int v = value ? atoi(value) : 1;
++    return (v >= 1 && v <= 4) ? v : 1;
++  }();
++  return divisor;
++}
++#endif
++
++GHOST_TSuccess GHOST_WindowSDL::setWindowCursorGrab(GHOST_TGrabCursorMode mode)
++{
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  system_->pointerLockUpdateForGrab(this, mode);
++#else
++  (void)mode;
++#endif
++  return GHOST_kSuccess;
++}
++
++bool GHOST_WindowSDL::getCursorGrabUseSoftwareDisplay()
++{
++#ifdef GHOST_SDL_USE_POINTER_LOCK
++  /* The system hides a locked pointer, draw it where it would have been wrapped to. */
++  return cursor_grab_ == GHOST_kGrabWrap && system_->pointerLockIsActive(this);
++#else
++  return false;
++#endif
++}
++
++GHOST_TSuccess GHOST_WindowSDL::getCursorBitmap(GHOST_CursorBitmapRef *bitmap)
+ {
++  if (custom_cursor_rgba_.data.empty()) {
++    return GHOST_kFailure;
++  }
++  bitmap->data = custom_cursor_rgba_.data.data();
++  bitmap->data_size[0] = custom_cursor_rgba_.size[0];
++  bitmap->data_size[1] = custom_cursor_rgba_.size[1];
++  bitmap->hot_spot[0] = custom_cursor_rgba_.hot_spot[0];
++  bitmap->hot_spot[1] = custom_cursor_rgba_.hot_spot[1];
+   return GHOST_kSuccess;
+ }
+ 
+ GHOST_TSuccess GHOST_WindowSDL::setWindowCursorShape(GHOST_TStandardCursor shape)
+ {
++  custom_cursor_rgba_.data.clear();
++
++#ifdef __ANDROID__
++  /* Only reached when one of Blender's own cursors could not be created. */
++  static SDL_Cursor *system_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
++  if (system_cursor) {
++    SDL_SetCursor(system_cursor);
++    return GHOST_kSuccess;
++  }
++#endif
++
+   SDL_Cursor *cursor = getStandardCursorShape(shape);
+   if (cursor == nullptr) {
+     cursor = getStandardCursorShape(GHOST_kStandardCursorDefault);
+@@ -657,15 +720,80 @@ GHOST_TSuccess GHOST_WindowSDL::setWindowCursorShape(GHOST_TStandardCursor shape
+ 
+ GHOST_TSuccess GHOST_WindowSDL::hasCursorShape(GHOST_TStandardCursor shape)
+ {
++#ifdef __ANDROID__
++  /* The shapes above are 16 pixels wide, far too small for the screen of a phone. Have Blender use
++   * the cursors it ships with, which it scales to the display. */
++  (void)shape;
++  return GHOST_kFailure;
++#endif
+   return (getStandardCursorShape(shape)) ? GHOST_kSuccess : GHOST_kFailure;
+ }
+ 
++GHOST_TSuccess GHOST_WindowSDL::setWindowCustomCursorRGBA(const uint8_t *rgba,
++                                                          const int size[2],
++                                                          const int hot_spot[2])
++{
++  SDL_Surface *surface = SDL_CreateSurface(size[0], size[1], SDL_PIXELFORMAT_RGBA32);
++  if (surface == nullptr) {
++    return GHOST_kFailure;
++  }
++  const size_t row_size = size_t(size[0]) * 4;
++  for (int y = 0; y < size[1]; y++) {
++    memcpy(static_cast<uint8_t *>(surface->pixels) + size_t(y) * surface->pitch,
++           rgba + size_t(y) * row_size,
++           row_size);
++  }
++
++  int scale = 1;
++#ifdef __ANDROID__
++  /* The system draws the cursor in pixels of the screen, not of the window. */
++  scale = android_render_divisor();
++  if (scale > 1) {
++    SDL_Surface *surface_scaled = SDL_ScaleSurface(
++        surface, size[0] * scale, size[1] * scale, SDL_SCALEMODE_LINEAR);
++    if (surface_scaled) {
++      SDL_DestroySurface(surface);
++      surface = surface_scaled;
++    }
++    else {
++      scale = 1;
++    }
++  }
++#endif
++
++  SDL_Cursor *cursor = SDL_CreateColorCursor(surface, hot_spot[0] * scale, hot_spot[1] * scale);
++  SDL_DestroySurface(surface);
++  if (cursor == nullptr) {
++    return GHOST_kFailure;
++  }
++
++  /* Set the new cursor before destroying the previous one, which would otherwise
++   * show the default cursor for a moment. */
++  SDL_SetCursor(cursor);
++  if (sdl_custom_cursor_) {
++    SDL_DestroyCursor(sdl_custom_cursor_);
++  }
++  sdl_custom_cursor_ = cursor;
++
++  custom_cursor_rgba_.data.assign(rgba, rgba + row_size * size_t(size[1]));
++  custom_cursor_rgba_.size[0] = size[0];
++  custom_cursor_rgba_.size[1] = size[1];
++  custom_cursor_rgba_.hot_spot[0] = hot_spot[0];
++  custom_cursor_rgba_.hot_spot[1] = hot_spot[1];
++  return GHOST_kSuccess;
++}
++
+ GHOST_TSuccess GHOST_WindowSDL::setWindowCustomCursorShape(const uint8_t *bitmap,
+                                                            const uint8_t *mask,
+                                                            const int size[2],
+                                                            const int hot_spot[2],
+                                                            bool /*can_invert_color*/)
+ {
++  if (mask == nullptr) {
++    return setWindowCustomCursorRGBA(bitmap, size, hot_spot);
++  }
++  custom_cursor_rgba_.data.clear();
++
+   if (sdl_custom_cursor_) {
+     SDL_DestroyCursor(sdl_custom_cursor_);
+   }
+@@ -693,12 +821,7 @@ uint16_t GHOST_WindowSDL::getDPIHint()
+ #ifdef __ANDROID__
+   /* BlenderActivity may shrink the surface buffers; fewer pixels for the same screen means a
+    * proportionally lower density, else the UI would be drawn at twice its physical size. */
+-  static const int divisor = []() {
+-    const char *value = getenv("BLENDER_ANDROID_RENDER_DIVISOR");
+-    const int v = value ? atoi(value) : 1;
+-    return (v >= 1 && v <= 4) ? v : 1;
+-  }();
+-  return uint16_t(240 / divisor);
++  return uint16_t(240 / android_render_divisor());
+ #endif
+ 
+   SDL_DisplayID display_id = SDL_GetDisplayForWindow(sdl_win_);
+diff --git a/intern/ghost/intern/GHOST_WindowSDL.hh b/intern/ghost/intern/GHOST_WindowSDL.hh
+index 8a5093f1..7454c029 100644
+--- a/intern/ghost/intern/GHOST_WindowSDL.hh
++++ b/intern/ghost/intern/GHOST_WindowSDL.hh
+@@ -13,6 +13,7 @@
+ #include "GHOST_Window.hh"
+ 
+ #include <map>
++#include <vector>
+ 
+ #include <SDL3/SDL.h>
+ 
+@@ -26,6 +27,12 @@ class GHOST_WindowSDL : public GHOST_Window {
+ 
+   SDL_Window *sdl_win_;
+   SDL_Cursor *sdl_custom_cursor_;
++  /** The last RGBA cursor, for the window manager to draw while the pointer is locked. */
++  struct {
++    std::vector<uint8_t> data;
++    int size[2] = {0, 0};
++    int hot_spot[2] = {0, 0};
++  } custom_cursor_rgba_;
+   GHOST_GPUDevice preferred_device_;
+ 
+  public:
+@@ -68,6 +75,8 @@ class GHOST_WindowSDL : public GHOST_Window {
+   void getClientBounds(GHOST_Rect &bounds) const override;
+   void getSafeArea(GHOST_Rect &bounds) const override;
+ 
++  GHOST_TSuccess getCursorBitmap(GHOST_CursorBitmapRef *bitmap) override;
++
+  protected:
+   /**
+    * \param type: The type of rendering context create.
+@@ -76,6 +85,7 @@ class GHOST_WindowSDL : public GHOST_Window {
+   GHOST_Context *newDrawingContext(GHOST_TDrawingContextType type) override;
+ 
+   GHOST_TSuccess setWindowCursorGrab(GHOST_TGrabCursorMode mode) override;
++  bool getCursorGrabUseSoftwareDisplay() override;
+ 
+   GHOST_TSuccess setWindowCursorShape(GHOST_TStandardCursor shape) override;
+   GHOST_TSuccess hasCursorShape(GHOST_TStandardCursor shape) override;
+@@ -113,4 +123,9 @@ class GHOST_WindowSDL : public GHOST_Window {
+   }
+ 
+   uint16_t getDPIHint() override;
++
++ private:
++  GHOST_TSuccess setWindowCustomCursorRGBA(const uint8_t *rgba,
++                                           const int size[2],
++                                           const int hot_spot[2]);
+ };
+diff --git a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+index 44dbbfa5..f15ad5f1 100644
+--- a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
++++ b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+@@ -284,6 +284,9 @@ public class BlenderActivity extends SDLActivity {
+ 
+     @Override
+     public void onWindowFocusChanged(boolean hasFocus) {
++        if (mSurface instanceof BlenderSurface) {
++            ((BlenderSurface) mSurface).onWindowFocus(hasFocus);
++        }
+         super.onWindowFocusChanged(hasFocus);
+         if (hasFocus) {
+             hideNavigationBar();
+diff --git a/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java b/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
+index 54b1e636..33605b2b 100644
+--- a/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
++++ b/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
+@@ -2,9 +2,11 @@ package org.blender.blender;
+ 
+ import android.content.Context;
+ import android.graphics.Matrix;
++import android.view.KeyEvent;
+ import android.view.MotionEvent;
+ import android.view.View;
+ 
++import org.libsdl.app.BlenderInput;
+ import org.libsdl.app.SDLActivity;
+ import org.libsdl.app.SDLSurface;
+ 
+@@ -15,18 +17,25 @@ import org.libsdl.app.SDLSurface;
+  *
+  * SDL takes its window size from the surface buffers but reads input in view pixels, so input
+  * events are scaled into buffer space before SDL sees them.
++ *
++ * Mouse and keyboard events are handled by BlenderInput, touch and pen events by SDL.
+  */
+ public class BlenderSurface extends SDLSurface {
+     private final int divisor;
+     private final Matrix inputScale = new Matrix();
++    private final BlenderInput input;
+ 
+     public BlenderSurface(Context context, int divisor) {
+         super(context);
+         this.divisor = Math.max(1, divisor);
+         inputScale.setScale(1.0f / this.divisor, 1.0f / this.divisor);
++        input = new BlenderInput(this, 1.0f / this.divisor);
+ 
+         final View.OnGenericMotionListener sdlListener = SDLActivity.getMotionListener();
+         setOnGenericMotionListener((v, event) -> {
++            if (BlenderInput.isMouse(event)) {
++                return input.onMotionEvent(event, false);
++            }
+             MotionEvent scaled = scaledEvent(event);
+             try {
+                 return sdlListener.onGenericMotion(v, scaled);
+@@ -57,8 +66,25 @@ public class BlenderSurface extends SDLSurface {
+         }
+     }
+ 
++    public void onWindowFocus(boolean hasFocus) {
++        if (hasFocus) {
++            input.updateSettings();
++        }
++        else {
++            input.releaseAll();
++        }
++    }
++
++    @Override
++    public boolean onKey(View v, int keyCode, KeyEvent event) {
++        return input.onKey(keyCode, event) || super.onKey(v, keyCode, event);
++    }
++
+     @Override
+     public boolean onTouch(View v, MotionEvent event) {
++        if (BlenderInput.isMouse(event)) {
++            return input.onMotionEvent(event, false);
++        }
+         MotionEvent scaled = scaledEvent(event);
+         try {
+             return super.onTouch(v, scaled);
+@@ -70,13 +96,7 @@ public class BlenderSurface extends SDLSurface {
+ 
+     @Override
+     public boolean onCapturedPointerEvent(MotionEvent event) {
+-        MotionEvent scaled = scaledEvent(event);
+-        try {
+-            return super.onCapturedPointerEvent(scaled);
+-        }
+-        finally {
+-            recycleScaled(scaled, event);
+-        }
++        return input.onMotionEvent(event, true);
+     }
+ 
+     private MotionEvent scaledEvent(MotionEvent event) {
+diff --git a/release/android/app/src/main/java/org/libsdl/app/BlenderInput.java b/release/android/app/src/main/java/org/libsdl/app/BlenderInput.java
+new file mode 100644
+index 00000000..adbaf146
+--- /dev/null
++++ b/release/android/app/src/main/java/org/libsdl/app/BlenderInput.java
+@@ -0,0 +1,347 @@
++package org.libsdl.app;
++
++import android.content.Context;
++import android.os.Build;
++import android.provider.Settings;
++import android.view.InputDevice;
++import android.view.KeyCharacterMap;
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++import android.view.View;
++
++/**
++ * Mouse and keyboard input the way desktop applications expect it. Used by BlenderSurface in place
++ * of SDL's own handling of these devices. It lives in SDL's package since the relative mouse mode
++ * and the text input entry point are not accessible from outside, which avoids changes to SDL.
++ *
++ * Differences to SDL's handling:
++ * - The state of all buttons is compared on every event. Android reports buttons through different
++ *   streams of events, which get cancelled when the pointer is captured or released during a drag.
++ *   Tracking their state is what keeps buttons from getting stuck or from being missed.
++ * - Motion doesn't jump in the short time between requesting the capture and receiving it.
++ * - While a button is held all positions between two frames are sent, for smooth brush strokes.
++ * - The text of a key is sent before the key, from the layout selected in the system settings,
++ *   including dead keys. SDL sends it afterwards, too late to be part of the same event.
++ */
++public final class BlenderInput {
++    private static final int MOUSE_BUTTONS =
++        MotionEvent.BUTTON_PRIMARY | MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY |
++        MotionEvent.BUTTON_BACK | MotionEvent.BUTTON_FORWARD;
++
++    /* Distance of a two finger swipe on a touch-pad that equals one step of a wheel,
++     * in density independent pixels. */
++    private static final float TOUCHPAD_WHEEL_STEP = 24.0f;
++
++    private final View view;
++    /** From pixels of the view to pixels of the window, see BlenderSurface. */
++    private final float scale;
++
++    /** Buttons that were reported to SDL as pressed. */
++    private int sentButtons = 0;
++    /** Set for devices that press without reporting any button. */
++    private boolean pressWithoutButton = false;
++
++    private boolean hasLast = false;
++    private float lastX, lastY;
++
++    private long relativeTime = 0;
++    private float relativeGain = 1.0f;
++    private float pointerSpeed = 1.0f;
++
++    private int deadKey = 0;
++
++    public BlenderInput(View view, float scale) {
++        this.view = view;
++        this.scale = scale;
++        updateSettings();
++    }
++
++    /** Call when the window gains focus, the settings may have been changed meanwhile. */
++    public void updateSettings() {
++        pointerSpeed = readPointerSpeed(view.getContext());
++    }
++
++    /** Call when the window loses focus, from there on releases are sent to another application. */
++    public void releaseAll() {
++        pressWithoutButton = false;
++        syncButtons(0);
++        hasLast = false;
++        deadKey = 0;
++    }
++
++    /* ---------------------------------------------------------------------------------------- */
++    /* Mouse. */
++
++    public static boolean isMouse(MotionEvent event) {
++        if (event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
++            return true;
++        }
++        if (!event.isFromSource(InputDevice.SOURCE_MOUSE) || event.getPointerCount() != 1) {
++            return false;
++        }
++        switch (event.getToolType(0)) {
++            case MotionEvent.TOOL_TYPE_MOUSE:
++                return true;
++            case MotionEvent.TOOL_TYPE_FINGER:
++                /* Touch-pads move the same pointer. Before Android 14 gestures can't be told apart
++                 * from presses, leave these to the handling of touch. */
++                return Build.VERSION.SDK_INT >= 34;
++            default:
++                return false;
++        }
++    }
++
++    /**
++     * @param captured True for events from View.onCapturedPointerEvent, which report motion
++     *                 instead of a position.
++     */
++    public boolean onMotionEvent(MotionEvent event, boolean captured) {
++        final int action = event.getActionMasked();
++
++        if (action == MotionEvent.ACTION_SCROLL) {
++            SDLActivity.onNativeMouse(0,
++                                      MotionEvent.ACTION_SCROLL,
++                                      event.getAxisValue(MotionEvent.AXIS_HSCROLL),
++                                      event.getAxisValue(MotionEvent.AXIS_VSCROLL),
++                                      false);
++            return true;
++        }
++
++        if (!captured && isTouchpadSwipe(event)) {
++            onTouchpadSwipe(event);
++            return true;
++        }
++
++        /* The last event of a stream only says that the stream ends, because the pointer left or
++         * because it's captured from now on. Neither moves the pointer nor releases a button. */
++        if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_HOVER_EXIT) {
++            pressWithoutButton = false;
++            return true;
++        }
++
++        if (!captured) {
++            sendPositions(event);
++        }
++        else if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
++            sendCapturedTouchpad(event);
++        }
++        else {
++            sendCapturedMotion(event);
++        }
++
++        int buttons = event.getButtonState() & MOUSE_BUTTONS;
++        if (action == MotionEvent.ACTION_DOWN && !captured) {
++            pressWithoutButton = (buttons == 0);
++        }
++        else if (action == MotionEvent.ACTION_UP) {
++            pressWithoutButton = false;
++        }
++        if (pressWithoutButton) {
++            buttons |= MotionEvent.BUTTON_PRIMARY;
++        }
++        syncButtons(buttons);
++        return true;
++    }
++
++    private static boolean inRelativeMode() {
++        return SDLActivity.getMotionListener().inRelativeMode();
++    }
++
++    private void sendPositions(MotionEvent event) {
++        if (sentButtons != 0) {
++            final int historySize = event.getHistorySize();
++            for (int i = 0; i < historySize; i++) {
++                sendPosition(event.getHistoricalX(0, i), event.getHistoricalY(0, i));
++            }
++        }
++        sendPosition(event.getX(0), event.getY(0));
++    }
++
++    private void sendPosition(float viewX, float viewY) {
++        final float x = viewX * scale;
++        final float y = viewY * scale;
++        if (!inRelativeMode()) {
++            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, x, y, false);
++        }
++        else if (hasLast && (x != lastX || y != lastY)) {
++            /* The capture was requested but isn't in effect yet (or was refused). */
++            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, x - lastX, y - lastY, true);
++        }
++        hasLast = true;
++        lastX = x;
++        lastY = y;
++    }
++
++    private void sendCapturedMotion(MotionEvent event) {
++        hasLast = false;
++        final int action = event.getActionMasked();
++        if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_HOVER_MOVE) {
++            /* Presses and releases repeat the last motion. */
++            return;
++        }
++        float dx = event.getX(0);
++        float dy = event.getY(0);
++        final int historySize = event.getHistorySize();
++        for (int i = 0; i < historySize; i++) {
++            dx += event.getHistoricalX(0, i);
++            dy += event.getHistoricalY(0, i);
++        }
++        final float gain = accelerate(dx, dy, event.getEventTime()) * scale;
++        sendRelative(dx * gain, dy * gain);
++    }
++
++    /** Captured touch-pads report where the finger is on the pad. */
++    private void sendCapturedTouchpad(MotionEvent event) {
++        final int action = event.getActionMasked();
++        final float x = event.getX(0);
++        final float y = event.getY(0);
++        if (action == MotionEvent.ACTION_MOVE && hasLast && event.getPointerCount() == 1) {
++            final InputDevice device = event.getDevice();
++            final InputDevice.MotionRange range = (device != null) ?
++                device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD) : null;
++            final float padScale = (range != null && range.getRange() > 0.0f) ?
++                view.getWidth() / range.getRange() : 1.0f;
++            sendRelative((x - lastX) * padScale * scale, (y - lastY) * padScale * scale);
++        }
++        hasLast = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) &&
++                  event.getPointerCount() == 1;
++        lastX = x;
++        lastY = y;
++    }
++
++    private static void sendRelative(float dx, float dy) {
++        /* The last events of a capture may arrive after SDL is back to using positions. */
++        if ((dx != 0.0f || dy != 0.0f) && inRelativeMode()) {
++            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, dx, dy, true);
++        }
++    }
++
++    /**
++     * Captured motion is what the mouse measured. Apply the acceleration that the system would
++     * apply to the pointer, so the speed doesn't change noticeably when a drag gets captured.
++     */
++    private float accelerate(float dx, float dy, long time) {
++        final long elapsed = time - relativeTime;
++        relativeTime = time;
++        if (elapsed <= 0 || elapsed > 100) {
++            relativeGain = 1.0f;
++            return pointerSpeed;
++        }
++        /* The thresholds are those of Android's `VelocityControl`, in mouse counts per second. */
++        final float speed = (float) Math.hypot(dx, dy) * 1000.0f / elapsed;
++        final float gain = 1.0f + 2.0f * Math.max(0.0f, Math.min(1.0f, (speed - 500.0f) / 2500.0f));
++        relativeGain = (relativeGain + gain) * 0.5f;
++        return relativeGain * pointerSpeed;
++    }
++
++    private static float readPointerSpeed(Context context) {
++        try {
++            /* From -7 to 7, doubles every four steps. */
++            final int speed = Settings.System.getInt(context.getContentResolver(), "pointer_speed", 0);
++            return (float) Math.pow(2.0, Math.max(-7, Math.min(7, speed)) / 4.0);
++        }
++        catch (RuntimeException e) {
++            /* Not readable on this version of Android. */
++            return 1.0f;
++        }
++    }
++
++    private void syncButtons(int buttons) {
++        int changed = buttons ^ sentButtons;
++        while (changed != 0) {
++            final int button = Integer.lowestOneBit(changed);
++            changed &= ~button;
++            sentButtons ^= button;
++            final boolean pressed = (sentButtons & button) != 0;
++            /* The position was sent already. */
++            SDLActivity.onNativeMouse(sdlButtons(sentButtons),
++                                      pressed ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_UP,
++                                      0.0f,
++                                      0.0f,
++                                      true);
++        }
++    }
++
++    /** SDL's Android back-end has the side buttons the other way round than on other platforms. */
++    private static int sdlButtons(int buttons) {
++        int result = buttons & ~(MotionEvent.BUTTON_BACK | MotionEvent.BUTTON_FORWARD);
++        if ((buttons & MotionEvent.BUTTON_BACK) != 0) {
++            result |= MotionEvent.BUTTON_FORWARD;
++        }
++        if ((buttons & MotionEvent.BUTTON_FORWARD) != 0) {
++            result |= MotionEvent.BUTTON_BACK;
++        }
++        return result;
++    }
++
++    private static boolean isTouchpadSwipe(MotionEvent event) {
++        return Build.VERSION.SDK_INT >= 34 &&
++               event.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE;
++    }
++
++    /** Android reports a swipe on a touch-pad as a finger that drags the content. */
++    private void onTouchpadSwipe(MotionEvent event) {
++        final float x = event.getX(0);
++        final float y = event.getY(0);
++        if (event.getActionMasked() == MotionEvent.ACTION_MOVE && hasLast) {
++            final float step = TOUCHPAD_WHEEL_STEP * view.getResources().getDisplayMetrics().density;
++            SDLActivity.onNativeMouse(0,
++                                      MotionEvent.ACTION_SCROLL,
++                                      (lastX - x) / step,
++                                      (y - lastY) / step,
++                                      false);
++        }
++        hasLast = event.getActionMasked() != MotionEvent.ACTION_UP &&
++                  event.getActionMasked() != MotionEvent.ACTION_CANCEL;
++        lastX = x;
++        lastY = y;
++    }
++
++    /* ---------------------------------------------------------------------------------------- */
++    /* Keyboard. */
++
++    /** @return False when SDL should handle the event. */
++    public boolean onKey(int keyCode, KeyEvent event) {
++        if (event.getAction() != KeyEvent.ACTION_DOWN ||
++            /* SDL ignores the back key that side buttons of a mouse send along. */
++            event.isFromSource(InputDevice.SOURCE_MOUSE) ||
++            SDLControllerManager.isDeviceSDLJoystick(event.getDeviceId()))
++        {
++            return false;
++        }
++        final String text = textFromKey(event);
++        if (text != null) {
++            SDLInputConnection.nativeCommitText(text, 1);
++        }
++        SDLActivity.onNativeKeyDown(keyCode);
++        return true;
++    }
++
++    private String textFromKey(KeyEvent event) {
++        final boolean altGr = (event.getMetaState() & KeyEvent.META_ALT_RIGHT_ON) != 0;
++        if (event.isMetaPressed() || (event.isCtrlPressed() && !altGr)) {
++            /* Shortcuts don't enter text. */
++            return null;
++        }
++        int unicode = event.getUnicodeChar();
++        if (unicode == 0) {
++            return null;
++        }
++        if ((unicode & KeyCharacterMap.COMBINING_ACCENT) != 0) {
++            deadKey = unicode & KeyCharacterMap.COMBINING_ACCENT_MASK;
++            return null;
++        }
++        if (deadKey != 0) {
++            final int composed = KeyCharacterMap.getDeadChar(deadKey, unicode);
++            deadKey = 0;
++            if (composed != 0) {
++                unicode = composed;
++            }
++        }
++        if (Character.isISOControl(unicode)) {
++            /* Such as Enter and Tab. */
++            return null;
++        }
++        return new String(Character.toChars(unicode));
++    }
++}
+diff --git a/source/blender/blenkernel/BKE_wm_runtime.hh b/source/blender/blenkernel/BKE_wm_runtime.hh
+index c7ec104a..0d6ea246 100644
+--- a/source/blender/blenkernel/BKE_wm_runtime.hh
++++ b/source/blender/blenkernel/BKE_wm_runtime.hh
+@@ -264,6 +264,8 @@ struct WindowRuntime {
+     };
+     bool enabled = false;
+     bool initialized = false;
++    /** Not needed while a mouse (and with it most likely a keyboard) is in use. */
++    bool hidden_for_mouse = false;
+     bool collapsed = false;
+     bool show_confirm = false;
+     bool show_cancel = false;
+@@ -292,6 +294,8 @@ struct WindowRuntime {
+   bool cursor_hover_enabled = true;
+   /** Whether the last pointer input came from the touchscreen. */
+   bool cursor_is_touch = false;
++  /** Whether the last pointer input came from a pen, see #WM_window_pointer_is_mouse. */
++  bool cursor_is_pen = false;
+ 
+   /**
+    * The time when the key is pressed in milliseconds (see #GHOST_IEvent::getTime).
+diff --git a/source/blender/editors/interface/interface_handlers.cc b/source/blender/editors/interface/interface_handlers.cc
+index 33531c5b..13362ad5 100644
+--- a/source/blender/editors/interface/interface_handlers.cc
++++ b/source/blender/editors/interface/interface_handlers.cc
+@@ -5196,9 +5196,15 @@ static void do_but_extra_operator_icons_mousemove(Button *but,
+  * the other data editors, where press-and-drag already means box select or a stroke and
+  * must keep meaning that. False inside menus too: those scroll on their own path through
+  * #ui_handle_menu_event.
++ *
++ * Also false for a mouse, which has a wheel to scroll with. There widgets act on press, and
++ * dragging over them changes their values, the same as on any desktop.
+  */
+ static bool but_touch_scroll_region(const Button *but, const HandleButtonData *data)
+ {
++  if (data->window && WM_window_pointer_is_mouse(data->window)) {
++    return false;
++  }
+   if (but->block && block_is_menu(but->block)) {
+     return false;
+   }
+@@ -9246,8 +9252,9 @@ static int do_button(bContext *C, Block *block, Button *but, const wmEvent *even
+        * GHOST_SystemAndroid::touchLongPressCheck turns a held finger into this right-click
+        * before any left press is sent. Run the hold instead of the context menu for a pointer
+        * without tablet data; a stylus tip reaches the hold normally and its side button stays a
+-       * real right-click. Fingers lose the context menu on such buttons, a stylus keeps it. */
+-      if (but->hold_func != nullptr && event->tablet.active == EVT_TABLET_NONE) {
++       * real right-click. Fingers lose the context menu on such buttons, a stylus and a mouse
++       * keep it. */
++      if (but->hold_func != nullptr && (event->flag & WM_EVENT_TOUCH)) {
+         data->cancel = true;
+         button_activate_state(C, but, BUTTON_STATE_EXIT);
+         but->hold_func(C, data->region, but);
+@@ -11980,7 +11987,7 @@ static int handle_menu_event(bContext *C,
+   }
+ #endif
+ #ifdef __ANDROID__
+-  if (retval == WM_UI_HANDLER_CONTINUE) {
++  if (retval == WM_UI_HANDLER_CONTINUE && !WM_window_pointer_is_mouse(CTX_wm_window(C))) {
+     retval = handle_menu_touch_scroll_event(C, event, menu, inside);
+   }
+ #endif
+diff --git a/source/blender/editors/interface/interface_panel.cc b/source/blender/editors/interface/interface_panel.cc
+index 0556c53b..b8fe947c 100644
+--- a/source/blender/editors/interface/interface_panel.cc
++++ b/source/blender/editors/interface/interface_panel.cc
+@@ -2278,11 +2278,18 @@ static int panel_drag_collapse_handler(bContext *C, const wmEvent *event, void *
+   return retval;
+ }
+ 
++/**
++ * Whether dragging over panels scrolls the region instead of toggling the panels it crosses.
++ */
++static bool panel_touch_scroll(const bContext *C)
++{
+ #ifdef __ANDROID__
+-#  define PANEL_TOUCH_SCROLL true
++  return !WM_window_pointer_is_mouse(CTX_wm_window(C));
+ #else
+-#  define PANEL_TOUCH_SCROLL false
++  UNUSED_VARS(C);
++  return false;
+ #endif
++}
+ 
+ /**
+  * Whether an event over a panel header should collapse or expand it now.
+@@ -2294,14 +2301,14 @@ static int panel_drag_collapse_handler(bContext *C, const wmEvent *event, void *
+  * distinction. `but_touch_scroll_region` in `interface_handlers.cc` does the same for
+  * widgets.
+  */
+-static bool panel_header_event_is_activate(const wmEvent *event)
++static bool panel_header_event_is_activate(const bContext *C, const wmEvent *event)
+ {
+ #ifdef __ANDROID__
+-  if (event->type == LEFTMOUSE) {
++  if (event->type == LEFTMOUSE && !WM_window_pointer_is_mouse(CTX_wm_window(C))) {
+     return event->val == KM_CLICK;
+   }
+ #else
+-  UNUSED_VARS(event);
++  UNUSED_VARS(C, event);
+ #endif
+   return true;
+ }
+@@ -2348,7 +2355,7 @@ static void handle_layout_panel_header(
+   ED_region_tag_redraw(CTX_wm_region(C));
+   WM_tooltip_clear(C, CTX_wm_window(C));
+ 
+-  if (event_type == LEFTMOUSE && !PANEL_TOUCH_SCROLL) {
++  if (event_type == LEFTMOUSE && !panel_touch_scroll(C)) {
+     panel_drag_collapse_handler_add(C, !new_state);
+   }
+ }
+@@ -2414,7 +2421,7 @@ static void handle_panel_header(const bContext *C,
+ 
+     SET_FLAG_FROM_TEST(panel->flag, !panel_is_closed(panel), PNL_CLOSED);
+ 
+-    if (event_type == LEFTMOUSE && !PANEL_TOUCH_SCROLL) {
++    if (event_type == LEFTMOUSE && !panel_touch_scroll(C)) {
+       panel_drag_collapse_handler_add(C, panel_is_closed(panel));
+     }
+ 
+@@ -2809,7 +2816,7 @@ int handler_panel_region(bContext *C,
+     if ((has_panel_header && mouse_state == PANEL_MOUSE_INSIDE_HEADER)) {
+       /* All mouse clicks inside panel headers should return in break. */
+       if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER, LEFTMOUSE) &&
+-          panel_header_event_is_activate(event))
++          panel_header_event_is_activate(C, event))
+       {
+         retval = WM_UI_HANDLER_BREAK;
+         handle_panel_header(
+@@ -2822,7 +2829,7 @@ int handler_panel_region(bContext *C,
+     }
+     if (mouse_state == PANEL_MOUSE_INSIDE_LAYOUT_PANEL_HEADER) {
+       if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER, LEFTMOUSE) &&
+-          panel_header_event_is_activate(event))
++          panel_header_event_is_activate(C, event))
+       {
+         retval = WM_UI_HANDLER_BREAK;
+         handle_layout_panel_header(C, &block, mx, my, event->type);
+diff --git a/source/blender/editors/interface/view2d/view2d_ops.cc b/source/blender/editors/interface/view2d/view2d_ops.cc
+index 36a2c359..ef9cf816 100644
+--- a/source/blender/editors/interface/view2d/view2d_ops.cc
++++ b/source/blender/editors/interface/view2d/view2d_ops.cc
+@@ -246,6 +246,16 @@ static wmOperatorStatus view_pan_invoke(bContext *C, wmOperator *op, const wmEve
+ 
+   wmWindow *window = CTX_wm_window(C);
+ 
++#ifdef __ANDROID__
++  /* The key-map binds dragging with the left button for fingers and pens. With a mouse it's not
++   * supposed to scroll, leave the drag to whatever would use it on a desktop. */
++  if (event->type == LEFTMOUSE && event->val == KM_PRESS_DRAG && event->modifier == 0 &&
++      WM_window_pointer_is_mouse(window))
++  {
++    return OPERATOR_PASS_THROUGH;
++  }
++#endif
++
+   /* set up customdata */
+   view_pan_init(C, op);
+ 
+diff --git a/source/blender/editors/screen/screen_user_menu.cc b/source/blender/editors/screen/screen_user_menu.cc
+index 8e137749..460f3457 100644
+--- a/source/blender/editors/screen/screen_user_menu.cc
++++ b/source/blender/editors/screen/screen_user_menu.cc
+@@ -290,8 +290,9 @@ static const char *screen_user_menu_delete_operator(const eContextObjectMode mod
+ 
+ static void screen_user_menu_draw(const bContext *C, Menu *menu)
+ {
+-  /* Android demo: Fixed quick favorites overrides for demo purposes. */
+-  if (CTX_wm_view3d(C)) {
++  /* Android demo: Fixed quick favorites overrides for demo purposes.
++   * With a mouse and keyboard this is the menu of the user's own favorites as usual. */
++  if (CTX_wm_view3d(C) && !WM_window_pointer_is_mouse(CTX_wm_window(C))) {
+     ui::Layout &layout = *menu->layout;
+     const eContextObjectMode mode = CTX_data_mode_enum(C);
+     layout.operator_context_set(wm::OpCallContext::InvokeRegionWin);
+diff --git a/source/blender/windowmanager/WM_api.hh b/source/blender/windowmanager/WM_api.hh
+index c4127ae2..75a20015 100644
+--- a/source/blender/windowmanager/WM_api.hh
++++ b/source/blender/windowmanager/WM_api.hh
+@@ -2226,6 +2226,12 @@ void *WM_draw_cb_activate(wmWindow *win,
+                           void *customdata);
+ void WM_draw_cb_exit(wmWindow *win, void *handle);
+ 
++/**
++ * True when the last pointer input came from a mouse (or touch-pad) rather than from a finger or a
++ * pen. Input that was adapted to touch-screens should act the way it does on a desktop then.
++ */
++bool WM_window_pointer_is_mouse(const wmWindow *win);
++
+ /* Virtual keyboard (`wm_virtual_keyboard.cc`). */
+ 
+ /**
+diff --git a/source/blender/windowmanager/intern/wm_event_system.cc b/source/blender/windowmanager/intern/wm_event_system.cc
+index 19bbf3dc..e64d69ff 100644
+--- a/source/blender/windowmanager/intern/wm_event_system.cc
++++ b/source/blender/windowmanager/intern/wm_event_system.cc
+@@ -4399,6 +4399,7 @@ void wm_event_do_handlers(bContext *C)
+           }
+         }
+         win.runtime->cursor_is_touch = is_touch;
++        win.runtime->cursor_is_pen = !is_touch && event->tablet.active != EVT_TABLET_NONE;
+         win.runtime->cursor_hover_enabled = true;
+       }
+ 
+@@ -6240,6 +6241,11 @@ static bool wm_event_is_ignorable_key_press(const wmWindow *win, const wmEvent &
+   return wm_event_is_same_key_press(last_event, event);
+ }
+ 
++bool WM_window_pointer_is_mouse(const wmWindow *win)
++{
++  return !win->runtime->cursor_is_touch && !win->runtime->cursor_is_pen;
++}
++
+ static bke::WindowRuntime::TouchDragMode wm_touch_drag_start_mode(wmWindow *win,
+                                                                   const int32_t ghost_x,
+                                                                   const int32_t ghost_y,
+@@ -6663,9 +6669,8 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
+ #ifdef __ANDROID__
+       /* A finger cannot hit the few pixels that resize an editor, so a press that lands close to a
+        * border is moved onto it. A stylus is left alone: it is already precise, and moving its
+-       * press would take clicks it aimed at the editor. */
+-      if ((type == GHOST_kEventButtonDown) && (bd->button == GHOST_kButtonMaskLeft) &&
+-          (event.tablet.active == EVT_TABLET_NONE))
++       * press would take clicks it aimed at the editor. The same goes for a mouse. */
++      if ((type == GHOST_kEventButtonDown) && (bd->button == GHOST_kButtonMaskLeft) && bd->is_touch)
+       {
+         ED_screen_edge_snap_for_touch(win, event.xy);
+       }
+diff --git a/source/blender/windowmanager/intern/wm_files.cc b/source/blender/windowmanager/intern/wm_files.cc
+index 08d418fe..65355062 100644
+--- a/source/blender/windowmanager/intern/wm_files.cc
++++ b/source/blender/windowmanager/intern/wm_files.cc
+@@ -313,6 +313,7 @@ static void wm_file_read_setup_wm_substitute_old_window(wmWindowManager *oldwm,
+   win->runtime->eventstate = oldwin->runtime->eventstate;
+   win->runtime->event_last_handled = oldwin->runtime->event_last_handled;
+   win->runtime->cursor_is_touch = oldwin->runtime->cursor_is_touch;
++  win->runtime->cursor_is_pen = oldwin->runtime->cursor_is_pen;
+   win->runtime->cursor_hover_enabled = oldwin->runtime->cursor_hover_enabled;
+   oldwin->runtime->eventstate = nullptr;
+   oldwin->runtime->event_last_handled = nullptr;
+diff --git a/source/blender/windowmanager/intern/wm_modifier_wheel.cc b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+index c8bf43ca..bcf3e5ce 100644
+--- a/source/blender/windowmanager/intern/wm_modifier_wheel.cc
++++ b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+@@ -111,7 +111,7 @@ static rctf wheel_button_rect(const Wheel &wheel, const Button button)
+ 
+ static Button wheel_hit_test(const Wheel &wheel, const int xy[2])
+ {
+-  if (!wheel.enabled) {
++  if (!wheel.enabled || wheel.hidden_for_mouse) {
+     return Button::None;
+   }
+   for (const Button button : {Button::Handle,
+@@ -306,6 +306,28 @@ void wm_modifier_wheel_release(wmWindow *win, const uint64_t time)
+   wheel_redraw(win);
+ }
+ 
++/**
++ * Hide the wheel while a mouse is used and bring it back with the next touch.
++ */
++static void wheel_update_for_pointer(wmWindow *win, const bool is_mouse, const uint64_t time)
++{
++  Wheel &wheel = win->runtime->modifier_wheel;
++  if (wheel.hidden_for_mouse == is_mouse) {
++    return;
++  }
++  if (is_mouse && !wheel.contacts.is_empty()) {
++    /* A finger is on the wheel, keep it for as long as that takes. */
++    return;
++  }
++  wheel.hidden_for_mouse = is_mouse;
++  wheel.hover = Button::None;
++  if (is_mouse && wheel.modifiers) {
++    /* There is no way to see or release them any more. */
++    wm_event_modifier_wheel_set(win, 0, time);
++  }
++  wheel_redraw(win);
++}
++
+ bool wm_modifier_wheel_event(wmWindowManager *wm,
+                              wmWindow *win,
+                              const GHOST_TEventType type,
+@@ -329,6 +351,8 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
+   }
+   if (type == GHOST_kEventCursorMove) {
+     const auto &cursor = *static_cast<const GHOST_TEventCursorData *>(data);
++    wheel_update_for_pointer(
++        win, !cursor.is_touch && cursor.tablet.Active == GHOST_kTabletModeNone, time);
+     /* Modifier wheel ignores pen input. */
+     if (cursor.is_touch || cursor.tablet.Active != GHOST_kTabletModeNone) {
+       return false;
+@@ -498,7 +522,7 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
+ void wm_modifier_wheel_draw(wmWindow *win)
+ {
+   const Wheel &wheel = win->runtime->modifier_wheel;
+-  if (!wheel.enabled) {
++  if (!wheel.enabled || wheel.hidden_for_mouse) {
+     return;
+   }
+   wheel_clamp(win);
+-- 
+2.43.0
+

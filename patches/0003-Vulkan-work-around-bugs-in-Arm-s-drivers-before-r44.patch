@@ -1,0 +1,235 @@
+From 548409c7f05c77b3538faa87fbe45c77050c8528 Mon Sep 17 00:00:00 2001
+From: Blender Android <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 17:46:19 +0000
+Subject: [PATCH 3/6] Vulkan: work around bugs in Arm's drivers before r44
+
+Phones with a Mali-G610 such as the Redmi Note 13 Pro+ ship with release
+r38p1 of the driver, which:
+
+- Applies the depth comparison while the depth test is disabled. Pipelines
+  without a depth test used `VK_COMPARE_OP_NEVER`, so nothing was drawn.
+- Writes stencil for discarded fragments while the depth test is disabled.
+
+Also avoid extended dynamic state, dynamic vertex input and pipeline
+libraries on these drivers, compile at most 4 shaders at once on Android,
+and log each pipeline before it's created so that the log of a crash inside
+the driver names the shader.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ source/blender/gpu/vulkan/vk_backend.cc       | 20 ++++++++++++++
+ source/blender/gpu/vulkan/vk_device.cc        | 11 ++++++++
+ source/blender/gpu/vulkan/vk_device.hh        | 14 ++++++++++
+ .../gpu/vulkan/vk_graphics_pipeline.hh        | 27 +++++++++++++++----
+ source/blender/gpu/vulkan/vk_pipeline_pool.cc | 14 ++++++++++
+ 5 files changed, 81 insertions(+), 5 deletions(-)
+
+diff --git a/source/blender/gpu/vulkan/vk_backend.cc b/source/blender/gpu/vulkan/vk_backend.cc
+index 9219e763..c1ba938e 100644
+--- a/source/blender/gpu/vulkan/vk_backend.cc
++++ b/source/blender/gpu/vulkan/vk_backend.cc
+@@ -776,6 +776,19 @@ void VKBackend::detect_workarounds(VKDevice &device)
+     extensions.vertex_input_dynamic_state = false;
+   }
+ 
++  /* Arm's drivers of 2022 and 2023, such as r38p1 on phones with a Mali-G610. Avoid the optional
++   * features that were new then: extended dynamic state is reported to be unreliable by other
++   * applications, and the other two are related to it. Their purpose is to create fewer or cheaper
++   * pipelines, so the cost is some compilation time. */
++  if (device.is_arm_driver_older_than(44)) {
++    extensions.extended_dynamic_state = false;
++    extensions.vertex_input_dynamic_state = false;
++    extensions.graphics_pipeline_library = false;
++  }
++  if (device.is_arm_driver_older_than(40)) {
++    workarounds.stencil_discard_needs_depth_test = true;
++  }
++
+   /* Only enable by default dynamic rendering local read on Qualcomm devices. NVIDIA, AMD and Intel
+    * performance is better when disabled (20%). On Qualcomm devices the improvement can be
+    * substantial (16% on shader_balls.blend).
+@@ -1171,7 +1184,14 @@ void VKBackend::capabilities_init(VKDevice &device)
+   GCaps.max_storage_buffer_size = size_t(limits.maxStorageBufferRange);
+   GCaps.storage_buffer_alignment = limits.minStorageBufferOffsetAlignment;
+ 
++#ifdef __ANDROID__
++  /* Each compilation takes memory and keeps a core busy. Using all of them on a phone leaves
++   * nothing for the interface and risks running out of memory. Most phones have at most four fast
++   * cores. */
++  GCaps.max_parallel_compilations = std::clamp(BLI_system_thread_count() / 2, 1, 4);
++#else
+   GCaps.max_parallel_compilations = BLI_system_thread_count();
++#endif
+   GCaps.mem_stats_support = true;
+ 
+   uint32_t vk_extension_count;
+diff --git a/source/blender/gpu/vulkan/vk_device.cc b/source/blender/gpu/vulkan/vk_device.cc
+index 3f026fcc..6ae50363 100644
+--- a/source/blender/gpu/vulkan/vk_device.cc
++++ b/source/blender/gpu/vulkan/vk_device.cc
+@@ -94,11 +94,13 @@ void VKWorkarounds::log() const
+             " - [%c] Static viewport & scissor state\n"
+             " - [%c] No texture pool\n"
+             " - [%c] Missing sRGB clear conversions\n"
++            " - [%c] Depth test for discard with stencil\n"
+             " - [%c] Compute pipeline fallback",
+             not_aligned_pixel_formats ? 'X' : ' ',
+             static_viewport_scissor ? 'X' : ' ',
+             GCaps.texture_pool_workaround ? 'X' : ' ',
+             missing_srgb_clear_conversion ? 'X' : ' ',
++            stencil_discard_needs_depth_test ? 'X' : ' ',
+             compute_pipeline_fallback ? 'X' : ' ');
+ }
+ 
+@@ -509,6 +511,15 @@ std::string VKDevice::driver_version() const
+          StringRefNull(vk_physical_device_driver_properties_.driverInfo);
+ }
+ 
++bool VKDevice::is_arm_driver_older_than(const uint32_t major) const
++{
++  if (vk_physical_device_driver_properties_.driverID != VK_DRIVER_ID_ARM_PROPRIETARY) {
++    return false;
++  }
++  /* Release `r38p1` reports version 38.1.0. */
++  return VK_API_VERSION_MAJOR(vk_physical_device_properties_.driverVersion) < major;
++}
++
+ /** \} */
+ 
+ /* -------------------------------------------------------------------- */
+diff --git a/source/blender/gpu/vulkan/vk_device.hh b/source/blender/gpu/vulkan/vk_device.hh
+index b8c6f77b..117fe13a 100644
+--- a/source/blender/gpu/vulkan/vk_device.hh
++++ b/source/blender/gpu/vulkan/vk_device.hh
+@@ -192,6 +192,12 @@ struct VKWorkarounds {
+    */
+   bool missing_srgb_clear_conversion = false;
+ 
++  /**
++   * Arm drivers before r40 write to the stencil buffer for discarded fragments when the depth test
++   * is disabled.
++   */
++  bool stencil_discard_needs_depth_test = false;
++
+   /** Log enabled workarounds. */
+   void log() const;
+ };
+@@ -440,6 +446,14 @@ class VKDevice : public NonCopyable {
+   std::string vendor_name() const;
+   std::string driver_version() const;
+ 
++  /**
++   * Is this Arm's own driver for Mali GPUs, of a release before `r<major>`?
++   *
++   * These drivers are part of the system image. Phones often stay with the release they were sold
++   * with, regardless of the Android version they were updated to.
++   */
++  bool is_arm_driver_older_than(uint32_t major) const;
++
+   /**
+    * Check if a specific extension is supported by the device.
+    *
+diff --git a/source/blender/gpu/vulkan/vk_graphics_pipeline.hh b/source/blender/gpu/vulkan/vk_graphics_pipeline.hh
+index d64bc8de..16be29ef 100644
+--- a/source/blender/gpu/vulkan/vk_graphics_pipeline.hh
++++ b/source/blender/gpu/vulkan/vk_graphics_pipeline.hh
+@@ -82,7 +82,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
+     build_multisample_state();
+     build_viewport_state(graphics_info.shaders, workarounds);
+     build_rasterization_state(graphics_info.shaders, extensions);
+-    build_depth_stencil_state(graphics_info.shaders);
++    build_depth_stencil_state(graphics_info.shaders, workarounds);
+ 
+     build_color_blend_attachment_states(graphics_info.fragment_out);
+     build_color_blend_state();
+@@ -139,7 +139,7 @@ struct VKGraphicsPipelineCreateInfoBuilder {
+     build_multisample_state();
+     build_viewport_state(shaders_info, workarounds);
+     build_rasterization_state(shaders_info, extensions);
+-    build_depth_stencil_state(shaders_info);
++    build_depth_stencil_state(shaders_info, workarounds);
+     build_dynamic_rendering_shaders_lib(extensions, shaders_info);
+   }
+ 
+@@ -486,10 +486,19 @@ struct VKGraphicsPipelineCreateInfoBuilder {
+                                              vk_dynamic_states.data()};
+   }
+ 
+-  void build_depth_stencil_state(const VKGraphicsInfo::Shaders &shaders_info)
++  void build_depth_stencil_state(const VKGraphicsInfo::Shaders &shaders_info,
++                                 const VKWorkarounds &workarounds)
+   {
+     vk_pipeline_depth_stencil_state_create_info = {
+         VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
++    /* The comparisons are supposed to be ignored while the tests are disabled. Arm's r38p1 driver
++     * (Mali-G610) still applies the one for depth, and zero stands for #VK_COMPARE_OP_NEVER, so
++     * everything drawn without a depth test would disappear. Let them pass, which is what a
++     * disabled test means anyway. */
++    vk_pipeline_depth_stencil_state_create_info.depthCompareOp = VK_COMPARE_OP_ALWAYS;
++    vk_pipeline_depth_stencil_state_create_info.front.compareOp = VK_COMPARE_OP_ALWAYS;
++    vk_pipeline_depth_stencil_state_create_info.back.compareOp = VK_COMPARE_OP_ALWAYS;
++
+     if (shaders_info.has_depth) {
+       vk_graphics_pipeline_create_info.pDepthStencilState =
+           &vk_pipeline_depth_stencil_state_create_info;
+@@ -518,8 +527,16 @@ struct VKGraphicsPipelineCreateInfoBuilder {
+           vk_pipeline_depth_stencil_state_create_info.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+           break;
+         case GPU_DEPTH_NONE:
+-          vk_pipeline_depth_stencil_state_create_info.depthTestEnable = VK_FALSE;
+-          vk_pipeline_depth_stencil_state_create_info.depthCompareOp = VK_COMPARE_OP_NEVER;
++          /* Without the test there are no writes either, see #VkPipelineDepthStencilState. */
++          vk_pipeline_depth_stencil_state_create_info.depthWriteEnable = VK_FALSE;
++          vk_pipeline_depth_stencil_state_create_info.depthCompareOp = VK_COMPARE_OP_ALWAYS;
++          /* A test that always passes gives the same result, see
++           * #VKWorkarounds::stencil_discard_needs_depth_test. */
++          vk_pipeline_depth_stencil_state_create_info.depthTestEnable =
++              (workarounds.stencil_discard_needs_depth_test && shaders_info.has_stencil &&
++               shaders_info.state.stencil_test != GPU_STENCIL_NONE) ?
++                  VK_TRUE :
++                  VK_FALSE;
+           break;
+       }
+     }
+diff --git a/source/blender/gpu/vulkan/vk_pipeline_pool.cc b/source/blender/gpu/vulkan/vk_pipeline_pool.cc
+index 8b2b8fef..8c97cfb4 100644
+--- a/source/blender/gpu/vulkan/vk_pipeline_pool.cc
++++ b/source/blender/gpu/vulkan/vk_pipeline_pool.cc
+@@ -171,6 +171,18 @@ static VkPipeline vk_compute_pipeline_noop(VKDevice &device,
+   return vk_pipeline;
+ }
+ 
++/**
++ * When the compiler of a driver crashes, the last of these messages names the shader at fault.
++ */
++static void vk_pipeline_log_before_creation(const char *type, StringRefNull name)
++{
++#ifdef __ANDROID__
++  CLOG_INFO(&LOG, "Creating %s pipeline `%s`", type, name.c_str());
++#else
++  UNUSED_VARS(type, name);
++#endif
++}
++
+ VkPipeline VKPipelinePool::get_or_create_compute_pipeline(const VKComputeInfo &compute_info,
+                                                           const bool is_static_shader,
+                                                           VkPipeline vk_pipeline_base,
+@@ -227,6 +239,7 @@ VkPipeline VKPipelineMap<VKComputeInfo>::create(const VKComputeInfo &compute_inf
+ 
+   double start_time = BLI_time_now_seconds();
+   VkPipeline pipeline = VK_NULL_HANDLE;
++  vk_pipeline_log_before_creation("compute", name);
+   const VkResult result = device.functions.vkCreateComputePipelines(device.vk_handle(),
+                                                                     vk_pipeline_cache,
+                                                                     1,
+@@ -318,6 +331,7 @@ static VkPipeline create_graphics_pipeline_no_libs(const VKGraphicsInfo &graphic
+   /* Build pipeline. */
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   double start_time = BLI_time_now_seconds();
++  vk_pipeline_log_before_creation("graphics", name);
+   const VkResult result = device.functions.vkCreateGraphicsPipelines(
+       device.vk_handle(),
+       vk_pipeline_cache,
+-- 
+2.43.0
+

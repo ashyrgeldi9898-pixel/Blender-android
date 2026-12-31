@@ -1,0 +1,43 @@
+From 51666e403d34d2a4dd20a7820183eb5613fe1ccd Mon Sep 17 00:00:00 2001
+From: Blender Android <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 17:46:20 +0000
+Subject: [PATCH 5/6] EEVEE: limit the shadow pool on Android devices with 8 to
+ 12GB of memory
+
+The default is 512MB, which is allocated even for a material preview.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ source/blender/draw/engines/eevee/eevee_shadow.cc | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/source/blender/draw/engines/eevee/eevee_shadow.cc b/source/blender/draw/engines/eevee/eevee_shadow.cc
+index 5dadd0c2..ca761b55 100644
+--- a/source/blender/draw/engines/eevee/eevee_shadow.cc
++++ b/source/blender/draw/engines/eevee/eevee_shadow.cc
+@@ -611,7 +611,8 @@ void ShadowModule::init()
+   int pool_size_mb = scene.eevee.shadow_pool_size;
+ #ifdef __ANDROID__
+   /* The desktop default (512MB) is larger than the whole GPU budget on a phone or tablet, and
+-   * is allocated even for a small material preview. Cap it on memory constrained devices. */
++   * is allocated even for a small material preview. Cap it depending on how much memory the
++   * device has: it's shared with the system, which ends applications that use too much. */
+   {
+     const long pages = sysconf(_SC_PHYS_PAGES);
+     const long page_size = sysconf(_SC_PAGE_SIZE);
+@@ -621,6 +622,12 @@ void ShadowModule::init()
+     if (total_bytes != 0 && total_bytes < (6ull << 30)) {
+       pool_size_mb = min_ii(pool_size_mb, 16);
+     }
++    else if (total_bytes < (9ull << 30)) {
++      pool_size_mb = min_ii(pool_size_mb, 64);
++    }
++    else {
++      pool_size_mb = min_ii(pool_size_mb, 128);
++    }
+   }
+ #endif
+   const size_t pool_byte_size = enabled_ ? size_t(pool_size_mb) * square_i(1024) : 1;
+-- 
+2.43.0
+
