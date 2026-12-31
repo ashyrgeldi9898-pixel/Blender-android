@@ -1,0 +1,57 @@
+name: Emulator test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [test/**, .github/workflows/test.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: system-images;android-34;google_apis;x86_64
+    steps:
+      - uses: actions/checkout@v6
+      - name: Get the APK of the last build
+        run: |
+          run="$(gh run list --workflow build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          echo "Build $run"
+          gh run download "$run" --name blender-android-apk --dir apk
+          ls -l apk
+      - name: Install the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # Doesn't accept licenses, the one of the SDK is accepted already in the image of the runner.
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$IMAGE" \
+            < /dev/null | tr '\r' '\n' | grep -v '%' | tail -n 15
+          ls "$ANDROID_HOME/system-images"/*/*/
+          sudo apt-get install -y -q imagemagick > /dev/null
+      - name: Run
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n test -k "$IMAGE" -d pixel_6
+          config="$(find ~/.android ~/.config -name config.ini -path '*test.avd*' 2> /dev/null | head -n 1)"
+          cat >> "$config" <<'C'
+          hw.lcd.width=1600
+          hw.lcd.height=720
+          hw.lcd.density=240
+          hw.ramSize=8192
+          hw.cpu.ncore=4
+          disk.dataPartition.size=8G
+          hw.keyboard=yes
+          C
+          sed -i 's/^ *//' "$config"
+          emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
+            -feature Vulkan -accel on -memory 8192 -cores 4 > emulator.log 2>&1 &
+          timeout 400 adb wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done' || { tail -n 50 emulator.log; exit 1; }
+          timeout 40m bash test/emulator.sh apk/blender-android.apk out
+          tail -n 30 emulator.log
