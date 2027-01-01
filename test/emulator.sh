@@ -92,5 +92,7 @@ adb shell ls -l /sdcard/Download/Blender
 echo "=== blender-log.txt"; adb shell cat /sdcard/Download/Blender/blender-log.txt | tail -c 30000
 echo "=== why activities were started again"; adb logcat -d -b events | grep -iE 'relaunch|config' | tail -n 20
 echo "=== crash buffer"; adb logcat -d -b crash | tail -n 120
+echo "=== names of the functions"
+adb logcat -d -b crash | python3 "$(dirname "$0")/symbols.py" symbols/libblender.symbols.xz | head -n 40
 echo "=== messages of Blender and errors"; pids="$(grep -oE "Start proc [0-9]+:$package" "$out/logcat.txt" | grep -oE '[0-9]+' | sort -u | tr '\n' '|')"
-grep -E "\( *(${pids%|})\)" "$out/logcat.txt" | head -n 400 | cut -c1-300
+grep -E "\( *(${pids%|})\)" "$out/logcat.txt" | grep -vE 'berberis|ALSOFT|GraphicsEnv' | head -n 300 | cut -c1-300
