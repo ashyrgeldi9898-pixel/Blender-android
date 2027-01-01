@@ -65,8 +65,9 @@ sleep 60
 seen=0
 if start; then
   shot start; messages
-  input center & pid=$!; sleep 25; shot pointer; wait "$pid"; messages
-  for step in orbit grab wheel sidebar; do
+  input center & pid=$!; sleep 14; shot pointer; wait "$pid"; messages
+  input center orbit & pid=$!; sleep 16; shot orbit; wait "$pid"; messages
+  for step in "grab" "wheel" "sidebar" "rename" "side"; do
     input center $step; messages
   done
   shot moved
@@ -96,3 +97,4 @@ echo "=== names of the functions"
 adb logcat -d -b crash | python3 "$(dirname "$0")/symbols.py" symbols/libblender.symbols.xz | head -n 40
 echo "=== messages of Blender and errors"; pids="$(grep -oE "Start proc [0-9]+:$package" "$out/logcat.txt" | grep -oE '[0-9]+' | sort -u | tr '\n' '|')"
 grep -E "\( *(${pids%|})\)" "$out/logcat.txt" | grep -vE 'berberis|ALSOFT|GraphicsEnv' | head -n 300 | cut -c1-300
+exit 0

@@ -67,16 +67,17 @@ def register():
 
 
 register()
-settle = 15000
+settle = 5000
 for step in sys.argv[1:]:
     if step == "center":
         # To the top left corner, then into the viewport.
-        move(-200, -200, 12); move(25, 18, 20); wait(settle)
+        # Slowly, because the system accelerates the pointer.
+        move(-200, -200, 12); move(5, 4, 100, 20); wait(3000)
     elif step == "orbit":
         # Far more than the width of the screen, in one direction.
-        button(MIDDLE, True); move(60, 4, 80); button(MIDDLE, False); wait(settle)
+        button(MIDDLE, True); move(15, 0, 160); button(MIDDLE, False); wait(settle)
     elif step == "grab":
-        key("g"); move(40, 0, 80); button(LEFT, True); button(LEFT, False); wait(settle)
+        key("g"); move(15, 0, 160); button(LEFT, True); button(LEFT, False); wait(settle)
     elif step == "sidebar":
         key("n"); wait(settle)
     elif step == "wheel":
@@ -85,6 +86,13 @@ for step in sys.argv[1:]:
         wait(settle)
     elif step == "menu":
         button(RIGHT, True); button(RIGHT, False); wait(settle)
+    elif step == "rename":
+        key("f2"); wait(3000)
+        for letter in "qwe":
+            key(letter)
+        key("enter"); wait(settle)
+    elif step == "side":
+        button(SIDE, True); button(SIDE, False); button(EXTRA, True); button(EXTRA, False); wait(3000)
     elif step == "escape":
         key("esc"); wait(settle)
 print("\n".join(out))
