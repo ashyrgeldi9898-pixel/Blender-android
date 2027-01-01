@@ -65,6 +65,8 @@ def register():
 
 
 register()
+# The first key after connecting a keyboard takes the emulator seconds.
+key("shift"); wait(5000)
 settle = 5000
 for step in sys.argv[1:]:
     if step == "center":
@@ -74,6 +76,9 @@ for step in sys.argv[1:]:
     elif step == "orbit":
         # Far more than the width of the screen, in one direction.
         button(MIDDLE, True); move(15, 0, 160); button(MIDDLE, False); wait(settle)
+    elif step == "pan":
+        # From the edge of the screen, where the pointer is captured at once.
+        move(20, 0, 60, 10); wait(1000); button(MIDDLE, True); move(15, 0, 120); button(MIDDLE, False); wait(settle)
     elif step == "grab":
         key("g"); move(15, 0, 160); button(LEFT, True); button(LEFT, False); wait(settle)
     elif step == "sidebar":
