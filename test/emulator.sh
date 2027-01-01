@@ -54,8 +54,10 @@ adb push -q "$(dirname "$0")/inside.py" /sdcard/Download/Blender/inside.py
 adb logcat -c
 adb logcat -v time > "$out/logcat.txt" &
 
+# The system is still busy with its first start, which restarts applications.
+sleep 60
 seen=0
-if start; then
+if start || start; then
   shot start; messages
   input center & pid=$!; sleep 25; shot pointer; wait "$pid"; messages
   for step in orbit grab wheel sidebar; do
@@ -82,6 +84,7 @@ if start; then
 fi
 adb shell ls -l /sdcard/Download/Blender
 echo "=== blender-log.txt"; adb shell cat /sdcard/Download/Blender/blender-log.txt | tail -c 30000
+echo "=== why activities were started again"; adb logcat -d -b events | grep -iE 'relaunch|config' | tail -n 20
 echo "=== crash buffer"; adb logcat -d -b crash | tail -n 120
 echo "=== messages of Blender and errors"; pids="$(grep -oE "Start proc [0-9]+:$package" "$out/logcat.txt" | grep -oE '[0-9]+' | sort -u | tr '\n' '|')"
 grep -E "\( *(${pids%|})\)" "$out/logcat.txt" | head -n 400 | cut -c1-300
