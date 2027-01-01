@@ -18,9 +18,13 @@ jobs:
   emulator:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        android: [34, 35, 36]
     env:
       GH_TOKEN: ${{ github.token }}
-      IMAGE: system-images;android-34;google_apis;x86_64
+      IMAGE: system-images;android-${{ matrix.android }};google_apis;x86_64
     steps:
       - uses: actions/checkout@v6
       - name: Get the APK of the last build

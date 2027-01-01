@@ -26,12 +26,18 @@ start() {
   adb shell am force-stop "$package"; sleep 2
   adb shell rm -f "$log"
   adb shell "am start -n $package/.BlenderActivity --es args '--python /sdcard/Download/Blender/inside.py $*'"
-  for i in $(seq 1 60); do
+  for i in $(seq 1 30); do
     sleep 10
     if ! alive; then echo "RESULT: not running after $((i * 10)) s"; return 1; fi
     if in_log 'TEST .* shading'; then echo "RESULT: interface ready after $((i * 10)) s"; sleep 30; return 0; fi
   done
-  echo "RESULT: no interface after 600 s"
+  echo "RESULT: no interface after 300 s"
+  shot nothing
+  pid="$(adb shell pidof "$package")"
+  echo "=== threads"; adb shell top -H -b -n 1 -p "$pid" | head -n 40
+  echo "=== window"; adb shell dumpsys window | grep -iE 'mCurrentFocus|mFocusedApp'
+  echo "=== stacks"; adb root > /dev/null; sleep 5; adb shell debuggerd -b "$pid" | grep -A 25 -E 'SDLThread|GPUWorker' | head -n 120
+  adb shell cat "/proc/$pid/task/*/wchan" | head -c 3000; echo
   return 1
 }
 
@@ -57,7 +63,7 @@ adb logcat -v time > "$out/logcat.txt" &
 # The system is still busy with its first start, which restarts applications.
 sleep 60
 seen=0
-if start || start; then
+if start; then
   shot start; messages
   input center & pid=$!; sleep 25; shot pointer; wait "$pid"; messages
   for step in orbit grab wheel sidebar; do
