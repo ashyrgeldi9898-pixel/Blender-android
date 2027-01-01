@@ -17,7 +17,7 @@ permissions:
 jobs:
   emulator:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
       IMAGE: system-images;android-34;google_apis;x86_64
@@ -65,5 +65,5 @@ jobs:
           emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
             -feature Vulkan -accel on -memory 8192 -cores 4 > emulator.log 2>&1 &
           timeout 400 adb wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done' || { tail -n 50 emulator.log; exit 1; }
-          timeout 40m bash test/emulator.sh apk/blender-android.apk out
+          timeout 65m bash test/emulator.sh apk/blender-android.apk out
           tail -n 30 emulator.log

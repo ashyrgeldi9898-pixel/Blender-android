@@ -18,41 +18,70 @@ shot() {
   echo "IMAGE-END $1"
 }
 alive() { adb shell pidof "$package" > /dev/null; }
+log=/sdcard/Download/Blender/blender-log.txt
+in_log() { adb shell "grep -cE '$1' $log" 2> /dev/null | grep -qE '[1-9]'; }
+
+# start <arguments after the script>: start Blender and wait until it draws.
+start() {
+  adb shell am force-stop "$package"; sleep 2
+  adb shell rm -f "$log"
+  adb shell "am start -n $package/.BlenderActivity --es args '--python /sdcard/Download/Blender/inside.py $*'"
+  for i in $(seq 1 60); do
+    sleep 10
+    if ! alive; then echo "RESULT: not running after $((i * 10)) s"; return 1; fi
+    if in_log 'TEST .* shading'; then echo "RESULT: interface ready after $((i * 10)) s"; sleep 30; return 0; fi
+  done
+  echo "RESULT: no interface after 600 s"
+  return 1
+}
+
+# input <steps>: use the virtual mouse and keyboard.
+input() {
+  echo "INPUT $*"
+  python3 "$(dirname "$0")/input.py" "$@" > "$out/input.json"
+  adb push -q "$out/input.json" /data/local/tmp/input.json > /dev/null
+  adb shell uinput /data/local/tmp/input.json 2>&1 | head -n 5
+}
+messages() { adb shell "grep 'TEST' $log" | tail -n "+$((seen + 1))"; seen="$(adb shell "grep -c TEST $log" | tr -d '\r')"; }
 
 adb shell getprop ro.product.cpu.abilist
 adb shell wm size
 adb install -r "$apk" || exit 1
 adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE allow
 adb shell settings put system accelerometer_rotation 0
+adb shell mkdir -p /sdcard/Download/Blender
+adb push -q "$(dirname "$0")/inside.py" /sdcard/Download/Blender/inside.py
 adb logcat -c
 adb logcat -v time > "$out/logcat.txt" &
-adb shell am start -W -n "$package/.BlenderActivity"
 
-started=no
-for i in $(seq 1 60); do
-  sleep 10
-  if ! alive; then echo "RESULT: not running after $((i * 10)) s"; break; fi
-  if adb shell "grep -c 'Creating graphics pipeline' /sdcard/Download/Blender/blender-log.txt" 2> /dev/null | grep -qE '[1-9]'; then
-    started=yes; echo "RESULT: drawing after $((i * 10)) s"; break
+seen=0
+if start; then
+  shot start; messages
+  input center & pid=$!; sleep 25; shot pointer; wait "$pid"; messages
+  for step in orbit grab wheel sidebar; do
+    input center $step; messages
+  done
+  shot moved
+  input center menu; shot menu; input escape; messages
+  alive && echo "RESULT: still running after the input" || echo "RESULT: stopped during the input"
+  adb shell cat "$log" | head -c 25000
+  echo; echo "=== EEVEE"
+  seen=0
+  if start -- --eevee; then
+    for i in $(seq 1 90); do
+      sleep 10
+      alive || { echo "RESULT: stopped while rendering"; break; }
+      in_log 'TEST .* render (done|failed)' && break
+    done
+    messages
+    sleep 90
+    shot eevee
+    adb pull -q /sdcard/Download/Blender/eevee.png "$out/" > /dev/null && { convert "$out/eevee.png" "$out/render.jpg"; echo "IMAGE-BEGIN render"; base64 -w 200 "$out/render.jpg"; echo "IMAGE-END render"; }
+    alive && echo "RESULT: still running at the end" || echo "RESULT: stopped at the end"
   fi
-done
-[ "$started" = yes ] && sleep 60
-shot start
-if alive; then
-  # Close the splash screen, then open the context menu of the viewport and orbit.
-  read -r w h < <(adb shell wm size | tail -n 1 | grep -oE '[0-9]+x[0-9]+' | tr 'x' ' ')
-  [ "$w" -lt "$h" ] && { t=$w; w=$h; h=$t; }
-  x=$((w * 35 / 100)); y=$((h * 30 / 100))
-  adb shell input mouse tap $x $y; sleep 20
-  shot click
-  adb shell input keyboard keyevent KEYCODE_N; sleep 20
-  shot sidebar
-  adb shell input mouse draganddrop $((w / 3)) $((h / 2)) $((w / 2)) $((h / 2)) 1500; sleep 20
-  shot drag
-  alive && echo "RESULT: still running at the end" || echo "RESULT: stopped during the test"
 fi
 adb shell ls -l /sdcard/Download/Blender
-echo "=== blender-log.txt"; adb shell cat /sdcard/Download/Blender/blender-log.txt | head -c 60000
+echo "=== blender-log.txt"; adb shell cat /sdcard/Download/Blender/blender-log.txt | tail -c 30000
 echo "=== crash buffer"; adb logcat -d -b crash | tail -n 120
 echo "=== messages of Blender and errors"; pids="$(grep -oE "Start proc [0-9]+:$package" "$out/logcat.txt" | grep -oE '[0-9]+' | sort -u | tr '\n' '|')"
 grep -E "\( *(${pids%|})\)" "$out/logcat.txt" | head -n 400 | cut -c1-300
