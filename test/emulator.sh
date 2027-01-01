@@ -68,14 +68,14 @@ if start; then
   shot start; messages
   input center & pid=$!; sleep 14; shot pointer; wait "$pid"; messages
   input center orbit & pid=$!; sleep 16; shot orbit; wait "$pid"; messages
-  for step in "pan" "grab" "wheel" "sidebar" "rename" "side"; do
+  for step in "late" "toolbar" "orbit" "pan" "grab" "wheel" "sidebar" "rename" "side"; do
     input center $step; messages
   done
   shot moved
   input center menu; shot menu; input escape; messages
   alive && echo "RESULT: still running after the input" || echo "RESULT: stopped during the input"
   adb shell cat "$log" | head -c 25000
-  echo; echo "=== system"; grep -iE 'InputDispatcher|InputReader|InputManager|Pointer.?Capture|InputMethod.*Time|WindowManager.*ocus' "$out/logcat.txt" | grep -v 'blender.input' | cut -c1-260 | tail -n 150
+  echo; echo "=== system"; grep -iE 'InputDispatcher|InputReader|InputManager|Pointer.?Capture|InputMethod.*Time|WindowManager.*ocus' "$out/logcat.txt" | grep -vE 'blender.input|multi_touch|Cannot release|Ignoring invalid|Reconfiguring|DisplayIdChanged' | cut -c1-260 | tail -n 150
   echo "=== input"; grep blender.input "$out/logcat.txt" | cut -c1-150 | head -n 1800
   echo "=== EEVEE"
   seen=0

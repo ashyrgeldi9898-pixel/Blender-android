@@ -76,6 +76,12 @@ for step in sys.argv[1:]:
     elif step == "orbit":
         # Far more than the width of the screen, in one direction.
         button(MIDDLE, True); move(15, 0, 160); button(MIDDLE, False); wait(settle)
+    elif step == "late":
+        # Like "orbit", with a pause after the press.
+        button(MIDDLE, True); wait(1500); move(15, 0, 160); button(MIDDLE, False); wait(settle)
+    elif step == "toolbar":
+        # Drag a box with the left button.
+        button(LEFT, True); wait(500); move(15, 0, 160); button(LEFT, False); wait(settle)
     elif step == "pan":
         # From the edge of the screen, where the pointer is captured at once.
         move(20, 0, 60, 10); wait(1000); button(MIDDLE, True); move(15, 0, 120); button(MIDDLE, False); wait(settle)
