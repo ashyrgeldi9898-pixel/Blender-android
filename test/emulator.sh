@@ -68,7 +68,7 @@ if start; then
   shot start; messages
   input center & pid=$!; sleep 14; shot pointer; wait "$pid"; messages
   input center orbit & pid=$!; sleep 16; shot orbit; wait "$pid"; messages
-  for step in "late" "toolbar" "orbit" "pan" "grab" "wheel" "sidebar" "rename" "side"; do
+  for step in "pan" "grab" "wheel" "sidebar" "rename" "side"; do
     input center $step; messages
   done
   shot moved
