@@ -1,0 +1,39 @@
+From 437abd8713d3c3996e8c5e935da3c391546ac94e Mon Sep 17 00:00:00 2001
+From: Blender Android <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 07:53:39 +0000
+Subject: [PATCH 9/9] Vulkan: find core functions that drivers don't list as
+ extensions
+
+Blender crashed at the start with drivers that have timeline semaphores and
+buffer addresses as part of Vulkan 1.2 without advertising the extensions.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ source/blender/gpu/vulkan/vk_device.cc | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/source/blender/gpu/vulkan/vk_device.cc b/source/blender/gpu/vulkan/vk_device.cc
+index 6ae50363..71584012 100644
+--- a/source/blender/gpu/vulkan/vk_device.cc
++++ b/source/blender/gpu/vulkan/vk_device.cc
+@@ -197,6 +197,17 @@ void VKDevice::init(GHOST_IContext *ghost_context)
+   VK_ALIAS_CORE_KHR(vkCmdEndRendering);
+ #undef VK_ALIAS_CORE_KHR
+ 
++  /* The other way around: a few calls in the backend use the *KHR names. Drivers don't have to
++   * provide those when they have the functions in core without advertising the extension. */
++#define VK_ALIAS_KHR_CORE(fn) \
++  if (functions.fn##KHR == nullptr) { \
++    functions.fn##KHR = functions.fn; \
++  }
++  VK_ALIAS_KHR_CORE(vkGetSemaphoreCounterValue);
++  VK_ALIAS_KHR_CORE(vkGetBufferDeviceAddress);
++  VK_ALIAS_KHR_CORE(vkGetDeviceImageMemoryRequirements);
++#undef VK_ALIAS_KHR_CORE
++
+   init_physical_device_extensions();
+   init_physical_device_properties();
+   init_physical_device_memory_properties();
+-- 
+2.43.0
+

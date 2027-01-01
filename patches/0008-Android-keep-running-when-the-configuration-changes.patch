@@ -1,7 +1,7 @@
 From 825d210872ffa025cedde5c5a92a5314e672ac88 Mon Sep 17 00:00:00 2001
 From: Blender Android <noreply@anthropic.com>
 Date: Fri, 1 Jan 2027 07:14:02 +0000
-Subject: [PATCH 8/8] Android: keep running when the configuration changes
+Subject: [PATCH 8/9] Android: keep running when the configuration changes
 
 Blender exited without saving for changes that were not declared as
 handled, such as the one of the country code when a SIM card registers.

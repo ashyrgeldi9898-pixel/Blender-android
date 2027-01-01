@@ -1,7 +1,7 @@
 From 7a0ba7ec88be1b942ef65aa92d0823cd1426d2bd Mon Sep 17 00:00:00 2001
 From: Kenn <kenn42000@yahoo.com>
 Date: Mon, 7 Dec 2026 16:50:25 -0500
-Subject: [PATCH 2/8] GHOST: SDL: release the Vulkan surface when Android
+Subject: [PATCH 2/9] GHOST: SDL: release the Vulkan surface when Android
  backgrounds the app
 
 Destroy the swapchain and VkSurfaceKHR on SDL_EVENT_WILL_ENTER_BACKGROUND
