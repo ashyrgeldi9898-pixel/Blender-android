@@ -1,7 +1,7 @@
 From 437abd8713d3c3996e8c5e935da3c391546ac94e Mon Sep 17 00:00:00 2001
 From: Blender Android <noreply@anthropic.com>
 Date: Fri, 1 Jan 2027 07:53:39 +0000
-Subject: [PATCH 9/9] Vulkan: find core functions that drivers don't list as
+Subject: [PATCH 09/10] Vulkan: find core functions that drivers don't list as
  extensions
 
 Blender crashed at the start with drivers that have timeline semaphores and

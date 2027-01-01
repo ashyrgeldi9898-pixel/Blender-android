@@ -1,7 +1,7 @@
 From ba4391671828f4634fbdd6826b1ea0977a00e32a Mon Sep 17 00:00:00 2001
 From: Blender Android <noreply@anthropic.com>
 Date: Fri, 1 Jan 2027 07:04:11 +0000
-Subject: [PATCH 7/9] Android: also set the environment from native code
+Subject: [PATCH 07/10] Android: also set the environment from native code
 
 On emulators and other devices that translate ARM code, it has a C library
 of its own, which does not see what was set from Java. Blender then failed

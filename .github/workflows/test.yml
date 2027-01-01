@@ -76,5 +76,5 @@ jobs:
           emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu ${{ matrix.gpu }} \
             -feature Vulkan -accel on -memory 8192 -cores 4 > emulator.log 2>&1 &
           timeout 400 adb wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done' || { tail -n 50 emulator.log; exit 1; }
-          timeout 65m bash test/emulator.sh apk/blender-android.apk out
+          SKIP_EEVEE="$(cat test/skip_eevee 2> /dev/null)" timeout 65m bash test/emulator.sh apk/blender-android.apk out
           tail -n 30 emulator.log

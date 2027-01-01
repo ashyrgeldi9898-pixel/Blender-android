@@ -1,0 +1,95 @@
+From 3d62ebfbb4086aa0288db798c30f447c108022e7 Mon Sep 17 00:00:00 2001
+From: Blender Android <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 08:34:17 +0000
+Subject: [PATCH 10/10] Android: optional log of mouse and keyboard events
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../org/blender/blender/BlenderSurface.java   |  6 +++++
+ .../java/org/libsdl/app/BlenderInput.java     | 24 +++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java b/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
+index 33605b2b..8015db22 100644
+--- a/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
++++ b/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
+@@ -99,6 +99,12 @@ public class BlenderSurface extends SDLSurface {
+         return input.onMotionEvent(event, true);
+     }
+ 
++    @Override
++    public void onPointerCaptureChange(boolean hasCapture) {
++        super.onPointerCaptureChange(hasCapture);
++        input.onPointerCaptureChange(hasCapture);
++    }
++
+     private MotionEvent scaledEvent(MotionEvent event) {
+         if (divisor <= 1) {
+             return event;
+diff --git a/release/android/app/src/main/java/org/libsdl/app/BlenderInput.java b/release/android/app/src/main/java/org/libsdl/app/BlenderInput.java
+index adbaf146..77281abc 100644
+--- a/release/android/app/src/main/java/org/libsdl/app/BlenderInput.java
++++ b/release/android/app/src/main/java/org/libsdl/app/BlenderInput.java
+@@ -2,7 +2,9 @@ package org.libsdl.app;
+ 
+ import android.content.Context;
+ import android.os.Build;
++import android.os.SystemClock;
+ import android.provider.Settings;
++import android.util.Log;
+ import android.view.InputDevice;
+ import android.view.KeyCharacterMap;
+ import android.view.KeyEvent;
+@@ -24,6 +26,10 @@ import android.view.View;
+  *   including dead keys. SDL sends it afterwards, too late to be part of the same event.
+  */
+ public final class BlenderInput {
++    /* To see what arrives: `adb shell setprop log.tag.blender.input DEBUG`, before starting. */
++    private static final String LOG_TAG = "blender.input";
++    private static final boolean LOG = Log.isLoggable(LOG_TAG, Log.DEBUG);
++
+     private static final int MOUSE_BUTTONS =
+         MotionEvent.BUTTON_PRIMARY | MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY |
+         MotionEvent.BUTTON_BACK | MotionEvent.BUTTON_FORWARD;
+@@ -69,6 +75,12 @@ public final class BlenderInput {
+         deadKey = 0;
+     }
+ 
++    public void onPointerCaptureChange(boolean hasCapture) {
++        if (LOG) {
++            Log.d(LOG_TAG, "capture " + hasCapture + " relative " + inRelativeMode());
++        }
++    }
++
+     /* ---------------------------------------------------------------------------------------- */
+     /* Mouse. */
+ 
+@@ -97,6 +109,14 @@ public final class BlenderInput {
+      */
+     public boolean onMotionEvent(MotionEvent event, boolean captured) {
+         final int action = event.getActionMasked();
++        if (LOG) {
++            Log.d(LOG_TAG, MotionEvent.actionToString(event.getAction()) +
++                           (captured ? " captured " : " ") + event.getX(0) + " " + event.getY(0) +
++                           " history " + event.getHistorySize() +
++                           " buttons " + event.getButtonState() +
++                           " relative " + inRelativeMode() +
++                           " late " + (SystemClock.uptimeMillis() - event.getEventTime()));
++        }
+ 
+         if (action == MotionEvent.ACTION_SCROLL) {
+             SDLActivity.onNativeMouse(0,
+@@ -302,6 +322,10 @@ public final class BlenderInput {
+ 
+     /** @return False when SDL should handle the event. */
+     public boolean onKey(int keyCode, KeyEvent event) {
++        if (LOG) {
++            Log.d(LOG_TAG, event.toString() +
++                           " late " + (SystemClock.uptimeMillis() - event.getEventTime()));
++        }
+         if (event.getAction() != KeyEvent.ACTION_DOWN ||
+             /* SDL ignores the back key that side buttons of a mouse send along. */
+             event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+-- 
+2.43.0
+
