@@ -1,7 +1,7 @@
 From 548409c7f05c77b3538faa87fbe45c77050c8528 Mon Sep 17 00:00:00 2001
 From: Blender Android <noreply@anthropic.com>
 Date: Thu, 31 Dec 2026 17:46:19 +0000
-Subject: [PATCH 3/6] Vulkan: work around bugs in Arm's drivers before r44
+Subject: [PATCH 3/7] Vulkan: work around bugs in Arm's drivers before r44
 
 Phones with a Mali-G610 such as the Redmi Note 13 Pro+ ship with release
 r38p1 of the driver, which:

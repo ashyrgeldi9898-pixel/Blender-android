@@ -1,0 +1,130 @@
+From ba4391671828f4634fbdd6826b1ea0977a00e32a Mon Sep 17 00:00:00 2001
+From: Blender Android <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 07:04:11 +0000
+Subject: [PATCH 7/7] Android: also set the environment from native code
+
+On emulators and other devices that translate ARM code, it has a C library
+of its own, which does not see what was set from Java. Blender then failed
+to start because it could not find its files.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../org/blender/blender/BlenderActivity.java  | 33 ++++++++++++++++---
+ .../java/org/blender/blender/CrashReport.java |  9 +++--
+ 2 files changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+index b4d4288a..150833f2 100644
+--- a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
++++ b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+@@ -10,6 +10,7 @@ import android.provider.DocumentsContract;
+ import android.os.Bundle;
+ import android.os.Environment;
+ import android.provider.Settings;
++import android.system.ErrnoException;
+ import android.system.Os;
+ import android.util.Log;
+ import android.view.View;
+@@ -24,7 +25,9 @@ import java.nio.file.Files;
+ import java.nio.file.StandardCopyOption;
+ import java.util.ArrayList;
+ import java.util.Collections;
++import java.util.LinkedHashMap;
+ import java.util.List;
++import java.util.Map;
+ 
+ import org.libsdl.app.SDLActivity;
+ import org.libsdl.app.SDLSurface;
+@@ -311,7 +314,7 @@ public class BlenderActivity extends SDLActivity {
+              * exposed by the NDK. Also allows defining its paths in less places. Temporary, shall be
+              * replaced by a NativeActivity property access, or direct access to the APK assets which
+              * would remove the need for extraction altogether. */
+-            Os.setenv("BLENDER_ANDROID_EXTRACT_DIR", extractDir.getAbsolutePath(), true);
++            setEnvironment("BLENDER_ANDROID_EXTRACT_DIR", extractDir.getAbsolutePath());
+ 
+             /* User home and temp directories, emulated from Linux and fed via environment variables.
+              * For now, give a custom sub-folder for $HOME, without which the user drops into the app
+@@ -319,12 +322,12 @@ public class BlenderActivity extends SDLActivity {
+              * TODO: Replace with a proper Blender-side Android implementation. */
+             File homeDir = new File(getFilesDir(), "home");
+             homeDir.mkdir();
+-            Os.setenv("HOME", homeDir.getAbsolutePath(), true);
+-            Os.setenv("TMPDIR", getCacheDir().getAbsolutePath(), true);
++            setEnvironment("HOME", homeDir.getAbsolutePath());
++            setEnvironment("TMPDIR", getCacheDir().getAbsolutePath());
+ 
+             /* GHOST scales its DPI hint by this so the UI keeps its physical size. */
+             renderScaleDivisor = computeRenderScaleDivisor();
+-            Os.setenv("BLENDER_ANDROID_RENDER_DIVISOR", Integer.toString(renderScaleDivisor), true);
++            setEnvironment("BLENDER_ANDROID_RENDER_DIVISOR", Integer.toString(renderScaleDivisor));
+             Log.i(LOG_TAG, "Render scale divisor: " + renderScaleDivisor);
+         } catch (Exception e) {
+             throw new RuntimeException("Failed to extract Blender runtime files", e);
+@@ -340,6 +343,10 @@ public class BlenderActivity extends SDLActivity {
+         File crashReport = new CrashReport(this).start();
+ 
+         super.onCreate(savedInstanceState);
++        if (!mBrokenLibraries) {
++            /* The native code starts later, once there is a surface to draw to. */
++            setNativeEnvironment();
++        }
+         requestAllFilesAccessIfNeeded();
+ 
+         if (crashReport != null) {
+@@ -349,6 +356,24 @@ public class BlenderActivity extends SDLActivity {
+         }
+     }
+ 
++    /* What was set with #setEnvironment. */
++    private static final Map<String, String> environment = new LinkedHashMap<>();
++
++    /* Pass a value to the native code, before it starts. */
++    static void setEnvironment(String name, String value) throws ErrnoException {
++        Os.setenv(name, value, true);
++        environment.put(name, value);
++    }
++
++    /* Where ARM code is translated, on emulators and some x86 devices, it uses a C library of its own
++     * that doesn't see what was set from Java. Set it from native code as well, which changes nothing
++     * elsewhere. */
++    private static void setNativeEnvironment() {
++        for (Map.Entry<String, String> entry : environment.entrySet()) {
++            nativeSetenv(entry.getKey(), entry.getValue());
++        }
++    }
++
+     /* Path as file managers show it. */
+     private static String displayPath(File file) {
+         String root = Environment.getExternalStorageDirectory().getPath() + "/";
+diff --git a/release/android/app/src/main/java/org/blender/blender/CrashReport.java b/release/android/app/src/main/java/org/blender/blender/CrashReport.java
+index a12d6acb..2e182323 100644
+--- a/release/android/app/src/main/java/org/blender/blender/CrashReport.java
++++ b/release/android/app/src/main/java/org/blender/blender/CrashReport.java
+@@ -6,7 +6,6 @@ import android.content.Context;
+ import android.content.SharedPreferences;
+ import android.os.Build;
+ import android.os.Environment;
+-import android.system.Os;
+ import android.util.Log;
+ 
+ import java.io.ByteArrayOutputStream;
+@@ -84,12 +83,12 @@ final class CrashReport {
+         }
+ 
+         try {
+-            Os.setenv("BLENDER_ANDROID_LOG_FILE", log.getAbsolutePath(), true);
++            BlenderActivity.setEnvironment("BLENDER_ANDROID_LOG_FILE", log.getAbsolutePath());
+             /* Renders with the default output path are written to the same folder. */
+-            Os.setenv("BLENDER_ANDROID_OUTPUT_DIR", dir.getAbsolutePath(), true);
+-            Os.setenv("BLENDER_ANDROID_DEVICE", Build.MANUFACTURER + " " + Build.MODEL, true);
++            BlenderActivity.setEnvironment("BLENDER_ANDROID_OUTPUT_DIR", dir.getAbsolutePath());
++            BlenderActivity.setEnvironment("BLENDER_ANDROID_DEVICE", Build.MANUFACTURER + " " + Build.MODEL);
+             if (Build.VERSION.SDK_INT >= 31) {
+-                Os.setenv("BLENDER_ANDROID_SOC", Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL, true);
++                BlenderActivity.setEnvironment("BLENDER_ANDROID_SOC", Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL);
+             }
+         }
+         catch (Exception e) {
+-- 
+2.43.0
+

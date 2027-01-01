@@ -1,7 +1,7 @@
 From 64b49cb2cb63f423d1f6a88103b25dca58076e26 Mon Sep 17 00:00:00 2001
 From: Blender Android <noreply@anthropic.com>
 Date: Thu, 31 Dec 2026 17:38:09 +0000
-Subject: [PATCH 1/6] Android: desktop mouse and keyboard behaviour
+Subject: [PATCH 1/7] Android: desktop mouse and keyboard behaviour
 
 - Lock the pointer when a drag runs out of screen, so orbiting, moving and
   number fields continue without limit.

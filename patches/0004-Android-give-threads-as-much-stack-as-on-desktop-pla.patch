@@ -1,7 +1,7 @@
 From c5505867b27ce24c7920acff7e81573811c746db Mon Sep 17 00:00:00 2001
 From: Blender Android <noreply@anthropic.com>
 Date: Thu, 31 Dec 2026 17:46:19 +0000
-Subject: [PATCH 4/6] Android: give threads as much stack as on desktop
+Subject: [PATCH 4/7] Android: give threads as much stack as on desktop
  platforms
 
 Threads get 1MB of stack by default, instead of 8MB on Linux. Shader
