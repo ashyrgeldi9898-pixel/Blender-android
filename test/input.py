@@ -13,7 +13,9 @@ KEYS = {c: k for c, k in zip("qwertyuiop", range(16, 26))}
 KEYS.update(zip("asdfghjkl", range(30, 39)))
 KEYS.update(zip("zxcvbnm", range(44, 51)))
 KEYS.update(esc=1, enter=28, shift=42, ctrl=29, alt=56, tab=15, backspace=14, f2=60, f12=88, space=57)
-MOUSE, KEYBOARD = 1, 2
+# One device with both, like a wireless set with a single receiver. Commands for separate devices
+# would run at the same time.
+MOUSE = KEYBOARD = 1
 out = []
 
 
@@ -55,14 +57,10 @@ def wheel(amount):
 
 
 def register():
-    command(MOUSE, "register", name="Test Mouse", vid=0x046D, pid=0x1001, bus="usb", configuration=[
+    command(MOUSE, "register", name="Test Mouse and Keyboard", vid=0x046D, pid=0x1001, bus="usb", configuration=[
         {"type": 100, "data": [EV_KEY, EV_REL]},
-        {"type": 101, "data": [LEFT, RIGHT, MIDDLE, SIDE, EXTRA]},
+        {"type": 101, "data": list(range(1, 128)) + [LEFT, RIGHT, MIDDLE, SIDE, EXTRA]},
         {"type": 102, "data": [REL_X, REL_Y, REL_WHEEL]}])
-    command(KEYBOARD, "register", name="Test Keyboard", vid=0x046D, pid=0x1002, bus="usb", configuration=[
-        {"type": 100, "data": [EV_KEY]},
-        {"type": 101, "data": list(range(1, 128))}])
-    command(KEYBOARD, "delay", duration=3000)
     wait(3000)
 
 
