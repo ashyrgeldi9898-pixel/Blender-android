@@ -57,7 +57,7 @@ class TEST_OT_events(bpy.types.Operator):
                 TEST_OT_events.mouse = position
         elif event.type not in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'TIMER_REPORT', 'WINDOW_DEACTIVATE'} \
                 and not event.type.startswith('TIMER'):
-            report("event", event.type, event.value, repr(event.unicode), position)
+            report("event", event.type, event.value, "repeat" if event.is_repeat else "", repr(event.unicode), position)
         return {'PASS_THROUGH'}
 
     def invoke(self, context, event):

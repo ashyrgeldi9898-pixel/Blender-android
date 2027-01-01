@@ -72,7 +72,7 @@ for step in sys.argv[1:]:
     if step == "center":
         # To the top left corner, then into the viewport.
         # Slowly, because the system accelerates the pointer.
-        move(-200, -200, 12); move(5, 4, 100, 20); wait(3000)
+        move(-200, -200, 12); move(5, 4, 48, 20); wait(3000)
     elif step == "orbit":
         # Far more than the width of the screen, in one direction.
         button(MIDDLE, True); move(15, 0, 160); button(MIDDLE, False); wait(settle)

@@ -62,6 +62,8 @@ adb logcat -v time > "$out/logcat.txt" &
 
 # The system is still busy with its first start, which restarts applications.
 sleep 60
+adb shell dumpsys input | grep -iE 'repeat'
+adb shell settings list secure | grep -iE 'repeat|ime|input_method'
 seen=0
 if start; then
   shot start; messages
@@ -71,7 +73,9 @@ if start; then
     input center $step; messages
   done
   shot moved
+  adb shell timeout 20 getevent -lt > "$out/getevent.txt" 2>&1 & sleep 3
   input center menu; shot menu; input escape; messages
+  grep -E 'KEY_ESC|REP' "$out/getevent.txt" | head -n 20
   alive && echo "RESULT: still running after the input" || echo "RESULT: stopped during the input"
   adb shell cat "$log" | head -c 25000
   echo; echo "=== EEVEE"
